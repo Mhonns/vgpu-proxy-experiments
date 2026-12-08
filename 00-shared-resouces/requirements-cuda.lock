@@ -1,0 +1,3 @@
+# PLACEHOLDER: direct dependencies only; replace with a full lock once tested.
+# Keep the vLLM version the same as in requirements-rocm.lock.
+vllm==0.34.0

@@ -1,0 +1,16 @@
+# vgpu-proxy is not public yet: clone it here, never commit it
+/03-vgpu-proxy/vgpu-proxy/
+
+# Model weights and VM images
+*.safetensors
+*.gguf
+*.raw
+*.qcow2
+*.img
+
+# Raw output of a run (attach it to a GitHub Release instead)
+/results/**/raw/
+
+# Python
+.venv/
+__pycache__/

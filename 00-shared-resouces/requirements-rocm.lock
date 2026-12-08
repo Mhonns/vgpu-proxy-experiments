@@ -1,0 +1,5 @@
+# PLACEHOLDER: direct dependencies only; replace with a full lock once tested.
+# Keep the vLLM version the same as in requirements-cuda.lock.
+--extra-index-url https://wheels.vllm.ai/rocm/
+vllm==0.34.0
+torch[device-gfx1201]==2.13.0

@@ -1,0 +1,27 @@
+# The experiment: the same on every GPU. Hardware details go in platforms/.
+# Override from the environment, e.g. REPS=1 ./run.sh ...
+# PLACEHOLDER: values marked "proposed" are not agreed yet.
+
+# Workload
+MODEL="${MODEL:-Qwen/Qwen3.5-0.8B}"          # source of the FP8 copy
+MODEL_REV="${MODEL_REV:-2fc06364715b967f1860aea9cf38778875588b17}"
+KV_CACHE_BYTES="${KV_CACHE_BYTES:-1073741824}"   # proposed: 1 GiB
+REQUEST_RATE="${REQUEST_RATE:-}"             # TODO: requests/s per vLLM server
+INPUT_TOKENS="${INPUT_TOKENS:-512}"          # proposed
+OUTPUT_TOKENS="${OUTPUT_TOKENS:-128}"        # proposed
+SEED="${SEED:-0}"
+
+# Sweep
+N_LIST="${N_LIST:-1 2 4 6 8 10 12}"          # VMs (baseline: vLLM processes in one VM)
+REPS="${REPS:-3}"
+
+# Each VM
+VM_CPUS="${VM_CPUS:-2}"                      # proposed
+VM_MEMORY="${VM_MEMORY:-8G}"                 # proposed
+VRAM_QUOTA_GIB="${VRAM_QUOTA_GIB:-8}"        # vgpu-proxy only
+VRAM_WAIT_SECS="${VRAM_WAIT_SECS:-60}"       # vgpu-proxy only; then "does not fit"
+
+# vgpu-proxy SPSC rings (README.md, "SPSC ring architecture")
+VGPU_PROXY_COMMIT="${VGPU_PROXY_COMMIT:-2251ec7}"
+RING_DEPTH="${RING_DEPTH:-8192}"             # command slots per channel, 128 B each
+RESP_DEPTH="${RESP_DEPTH:-8192}"             # response slots per channel, 64 B each
