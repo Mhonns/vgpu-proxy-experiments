@@ -98,28 +98,6 @@ their own daemons.
 | Rings per VM | 8 | 8 |
 | **Total per VM** | **8 MiB** | **4 MiB** |
 
-### Shared memory of one VM (1 GiB)
-
-| Offset | Area | Size |
-|---|---|---|
-| `0x0000000` | Superblock: header, telemetry, session table (which process owns which channel) | 8 KiB |
-| `0x0002000` | 8 command rings | 8 MiB |
-| `0x0802400` | 8 response rings | 4 MiB |
-| `0x0C03000` | 8 staging buffers, 16 MiB each | 128 MiB |
-| `0x8C03000` | Pinned memory pool, which the GPU accesses directly | about 884 MiB |
-
-The rings take about 1.2% of the region. Across all VMs:
-
-| VMs | 1 | 4 | 8 | 12 |
-|---|---|---|---|---|
-| Rings | 12 MiB | 48 MiB | 96 MiB | 144 MiB |
-| Shared regions (host RAM) | 1 GiB | 4 GiB | 8 GiB | 12 GiB |
-
-Every VM in a run uses the same ring sizes. They are set in
-[config.sh](config.sh) and must be powers of two from 64 to 65536. As an optional
-extra test, 1024 slots for both rings reduces ring memory from 12 MiB to 1.5 MiB
-per VM.
-
 ## Experiments
 
 | | Question | Baseline | vgpu-proxy |
