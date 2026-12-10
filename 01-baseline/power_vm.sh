@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Start or stop the passthrough VM. The first start creates it.
 #   ./power_vm.sh start | stop
+#   VM_CPUS=8 VM_MEMORY=16G ./power_vm.sh start    another size, for this start only
 set -euo pipefail
 source "$(dirname "$0")/vm.conf"
 
@@ -38,6 +39,7 @@ write_files:
     content: |
       Acquire::http::Proxy "http://$HOST_IP:3128";
       Acquire::https::Proxy "http://$HOST_IP:3128";
+$([[ -n $APT_MIRROR ]] && printf 'apt:\n  primary:\n    - arches: [default]\n      uri: %s\n' "$APT_MIRROR")
 # The image has the amdgpu driver but not its firmware; reboot to load both.
 package_update: true
 packages: [linux-firmware-amd-graphics]
@@ -56,20 +58,7 @@ EOF
 
 # Give the GPU to vfio-pci and let this user open it (needs sudo).
 prepare_gpu() {
-    local dev="/sys/bus/pci/devices/$GPU" group
-    [[ -e $dev ]] || die "no PCI device $GPU"
-    group="/dev/vfio/$(basename "$(readlink "$dev/iommu_group")")"
-    if [[ $(basename "$(readlink "$dev/driver")") != vfio-pci ]]; then
-        ! sudo fuser -s $(ls -d "$dev"/drm/{card,renderD}* 2>/dev/null | sed 's|.*/|/dev/dri/|') \
-            || die "GPU $GPU is in use; stop the vgpu-proxy VMs first"
-        sudo modprobe vfio-pci
-        echo vfio-pci | sudo tee "$dev/driver_override" >/dev/null
-        [[ ! -e $dev/driver ]] || echo "$GPU" | sudo tee "$dev/driver/unbind" >/dev/null
-        echo "$GPU" | sudo tee /sys/bus/pci/drivers_probe >/dev/null
-        echo | sudo tee "$dev/driver_override" >/dev/null
-    fi
-    ! sudo fuser -s "$group" || die "GPU $GPU is in use by another VM"
-    sudo chown "$USER" "$group"
+    GPU="$GPU" "$HERE/steal_gpu.sh"
     sudo prlimit --pid $$ --memlock=unlimited                  # VFIO locks all VM memory
 }
 
@@ -89,7 +78,7 @@ start() {
         --serial file="$VM_DIR/serial.log" --console off > "$VM_DIR/ch.log" 2>&1 &
     sleep 2
     running || { cat "$VM_DIR/ch.log" >&2; stop; die "the VM did not start"; }
-    echo "started at $GUEST_IP (GPU: ${GPU:-none}). First boot installs the GPU firmware and reboots (a few minutes), then ./ssh_vm.sh"
+    echo "started at $GUEST_IP ($VM_CPUS vCPUs, $VM_MEMORY RAM, GPU: ${GPU:-none}). First boot installs the GPU firmware and reboots (a few minutes), then ./ssh_vm.sh"
 }
 
 stop() {
@@ -104,5 +93,5 @@ stop() {
 
 case "${1:-}" in
     start|stop) "$1" ;;
-    *) sed -n '2,3p' "$0" | sed 's/^# //'; exit 1 ;;
+    *) sed -n '2,4p' "$0" | sed 's/^# //'; exit 1 ;;
 esac

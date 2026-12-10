@@ -1,0 +1,39 @@
+model:    Qwen3.5-0.8B-Q8_0
+requests: 50 (512 tokens in, 128 out, one at a time)
+TTFT ms:  mean 82.8  p50 79.7  p95 101.4  p99 107.6  min 74.2  max 110.0
+
+# 2026-12-09T14:19:12+00:00 baseline N=1: 4 vCPUs, 8G RAM, GPU 0000:04:00.0 passthrough, llama.cpp
+model:    Qwen3.5-0.8B-Q8_0
+requests: 50 (512 tokens in, 128 out, one at a time)
+TTFT ms:  mean 77.8  p50 78.2  p95 80.3  p99 81.3  min 74.7  max 81.3
+
+# 2026-12-09T14:58:54+00:00 baseline N=1: 4 vCPUs, 8G RAM, GPU 0000:04:00.0 passthrough, llama.cpp
+model:    Qwen3.5-0.8B-Q8_0
+requests: 50 (512 tokens in, 128 out, one at a time)
+TTFT ms:  mean 80.1  p50 79.2  p95 83.5  p99 107.0  min 76.0  max 109.8
+
+# 2026-12-09T15:27:44+00:00 baseline N=1: 4 vCPUs, 8G RAM, GPU 0000:04:00.0 passthrough, llama.cpp
+model:    Qwen3.5-0.8B-Q8_0
+requests: 50 (512 tokens in, 128 out, one at a time)
+TTFT ms:  mean 78.3  p50 78.5  p95 82.0  p99 83.6  min 74.8  max 84.5
+
+# 2026-12-09T16:26:22+00:00 baseline N=1: 4 vCPUs, 8G RAM, GPU 0000:04:00.0 passthrough, llama.cpp
+model:    Qwen3.5-0.8B-Q8_0
+requests: 50 (512 tokens in, 128 out, one at a time)
+TTFT ms:  mean 79.2  p50 78.4  p95 81.9  p99 103.9  min 75.1  max 104.8
+
+# 2026-12-09T17:03:42+00:00 baseline N=1: 4 vCPUs, 8G RAM, GPU 0000:04:00.0 passthrough, llama.cpp
+model:    Qwen3.5-0.8B-Q8_0
+requests: 50 (512 tokens in, 128 out, one at a time)
+TTFT ms:  mean 78.8  p50 78.5  p95 81.9  p99 94.0  min 74.5  max 104.0
+
+
+# 2026-12-09T18:46:15+00:00 baseline N=1: 4 vCPUs, 8G RAM, GPU 0000:04:00.0 passthrough, llama.cpp
+model:    Qwen3.5-0.8B-Q8_0
+requests: 50 (512 tokens in, 128 out, one at a time)
+TTFT ms:  mean 43.5  p50 43.0  p95 45.1  p99 46.3  min 42.4  max 46.6
+
+# 2026-12-09T19:04:44+00:00 baseline N=1: 4 vCPUs, 8G RAM, GPU 0000:04:00.0 passthrough, llama.cpp
+model:    Qwen3.5-0.8B-Q8_0
+requests: 50 (512 tokens in, 128 out, one at a time)
+TTFT ms:  mean 43.4  p50 43.0  p95 44.6  p99 46.0  min 42.4  max 46.1

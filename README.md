@@ -10,7 +10,10 @@ A good result is more VMs per GPU with only a small loss in latency and response
 time compared with a VM that has the GPU to itself.
 
 > **Status: draft.** The design below is proposed and there are no results yet.
-> The scripts are placeholders: only `./run.sh --dry-run` works.
+> `run.sh` can record the machine's specs (`init`), run the baseline with one
+> server (`baseline --n 1`), run the vgpu-proxy sweep (`vgpu-proxy --n ...`), and
+> print the plan (`--dry-run`). Both runs measure TTFT with llama.cpp from inside
+> the VMs; the vLLM load generator is not written yet.
 >
 > **vgpu-proxy is not public yet.** See [03-vgpu-proxy](03-vgpu-proxy/README.md).
 
@@ -112,23 +115,6 @@ same number of models inside the passthrough VM shows how much of the slowdown
 is not caused by vgpu-proxy. That VM gets the total vCPUs and RAM that the
 vgpu-proxy VMs would have.
 
-### Oversubscription ratio
-
-```text
-ratio = (number of VMs × VRAM quota per VM) / physical VRAM
-```
-
-With an 8 GiB quota on a 32 GiB card:
-
-| VMs | 1 | 2 | 4 | 6 | 8 | 10 | 12 |
-|---|---|---|---|---|---|---|---|
-| Ratio | 0.25 | 0.5 | 1.0 | 1.5 | 2.0 | 2.5 | 3.0 |
-
-This is oversubscription of **quotas**. The memory the VMs really use must still
-fit on the card: an allocation with no room waits until another VM frees memory.
-Runs therefore set a 60 s limit on that wait, and a VM that reaches it counts as
-"does not fit". Both the quota ratio and the VRAM actually used are reported.
-
 ## Workload
 
 | Setting | Value |
@@ -185,7 +171,7 @@ The answer to the follow-up question is the largest N where all of these hold:
 | GPU | AMD Radeon AI PRO R9700, 32 GiB (`gfx1201`) |
 | Hypervisor | Cloud Hypervisor v54.0 on KVM |
 | Guest | Ubuntu 26.04 |
-| VM size | 2 vCPUs, 8 GiB RAM (proposed) |
+| VM size | 4 vCPUs, 8 GiB RAM (proposed; [can be changed](#changing-the-vm-size)) |
 
 The machine has two R9700s from different manufacturers. **Both environments use
 the same physical card**, `0000:04:00.0`, so a difference between the cards
@@ -200,7 +186,7 @@ Files marked `*` are placeholders, and `+` do not exist yet.
 vgpu-proxy-experiments/
 ├── README.md
 ├── config.sh                      the experiment: same on every GPU
-├── run.sh *                       runs one environment on one platform
+├── run.sh                         records the specs (init); runs the baseline and the vgpu-proxy sweep
 ├── platforms/
 │   ├── amd-r9700.sh               GPU details: PCI address, driver, VRAM
 │   └── nvidia-xxxx.sh *           to fill in when the card is known
@@ -210,19 +196,36 @@ vgpu-proxy-experiments/
 │   ├── requirements-cuda.lock *   NVIDIA packages, same vLLM version
 │   ├── load.sh *                  load generator
 │   ├── monitor.sh *               GPU, VRAM, CPU and RAM during a run
-│   └── analyze.py *               tables and plots
+│   ├── analyze.py *               tables and plots
+│   └── utility/                   scripts to copy to a machine and run there
+│       ├── drivers/install_amd_driver.sh   AMD driver: firmware, rocm-smi, GPU access
+│       ├── vllm/load_vllm.sh               install vLLM and serve the model
+│       ├── llama/load_llamacpp.sh          build llama.cpp and serve the model (GGUF)
+│       ├── remote/run_on_hosts.sh          run a script on many machines at once over ssh
+│       └── measurement/measure_ttft.py     time to first token, run in the VM
 ├── 01-baseline/
-│   └── env.sh *                   passthrough VM
+│   ├── vm.conf                    VM settings: GPU, tap, disk size
+│   ├── power_vm.sh                start (creates it the first time) or stop the VM
+│   ├── steal_gpu.sh               move the GPU from amdgpu to vfio-pci, for the VM
+│   ├── ssh_vm.sh                  log in to the VM
+│   ├── clean_vm.sh                delete the VM and all its files
+│   ├── env.sh *                   vLLM servers in the passthrough VM
+│   └── vms/                       the VM's files (ignored by git)
 ├── 02-container-env/              later
 ├── 03-vgpu-proxy/
 │   ├── README.md                  how to get vgpu-proxy
-│   ├── env.sh *                   VMs and daemons, through vgpu-proxy's vm.sh
+│   ├── return_gpu.sh              move the GPU from vfio-pci back to amdgpu, for vgpu-proxy
+│   ├── spawn_vms.sh               start N VMs sharing the GPU, one daemon each
+│   ├── terminate_all_vms.sh       stop all of them, killing whatever does not stop
+│   ├── env.sh *                   vLLM servers in those VMs
 │   ├── isolation/ +               E4 tests
 │   └── vgpu-proxy/                your clone (ignored by git)
 ├── 04-ava/                        later, NVIDIA
 ├── 05-virtio/                     later, NVIDIA
 └── results/
-    ├── amd-r9700/                 <date>-<name>/<environment>/n<N>/rep<R>/
+    ├── amd-r9700/                 <d-m-yyyy>/: host-spec.json, vm-spec.json, driver-ver.json (init),
+    │                                           <measurement>-baseline.csv, <measurement>-vgpu-proxy.csv
+    │                              <date>-<name>/<environment>/n<N>/rep<R>/ (planned)
     └── nvidia-xxxx/
 ```
 
@@ -237,6 +240,159 @@ not need to know which environment they are testing:
 
 For the baseline, N is the number of vLLM processes in the one VM.
 
+## Recording the machine's specs
+
+Run this once on the test day, before measuring, so each result folder records
+the machine it came from:
+
+```bash
+./run.sh --platform amd-r9700 init
+```
+
+It writes three files to `results/amd-r9700/<d-m-yyyy>/` (today's date, such as
+`10-12-2026`). Use `--dir DIR` for another folder.
+
+The date is local time in `RESULTS_TZ` from `config.sh` (`Asia/Bangkok`). The host's clock is UTC, so
+without this a run between 00:00 and 07:00 Bangkok time would go into the
+previous day's folder. For another time zone: `RESULTS_TZ=Europe/Berlin ./run.sh ...`.
+The `time_stamp` column inside the CSV files stays UTC.
+
+| File | What it records |
+|---|---|
+| `host-spec.json` | Host OS, kernel and boot options, board, CPU, RAM, and each GPU: PCI address, driver now, PCIe link, NUMA node, IOMMU group, and which one the experiment uses |
+| `vm-spec.json` | VM size for the baseline and vgpu-proxy (vCPUs, RAM, disk, image, VRAM quota, ring depths) from `config.sh` and `01-baseline/vm.conf`, and what each running VM reports about itself |
+| `driver-ver.json` | Host kernel, `amdgpu` and `vfio-pci` builds, GPU firmware, ROCm and HIP packages, VBIOS, Cloud Hypervisor, the vgpu-proxy commit, the llama.cpp and vLLM versions the setup scripts install, and the driver and software inside each running VM |
+
+Notes:
+
+- `init` does not replace a file that already has content. Add `--force` to
+  replace it.
+- To record the guest side, start the VMs first. `init` reaches each running VM
+  over ssh with your own key. A VM started with `sudo ./power_vm.sh start` trusts
+  root's key, not yours, so it is listed as `"reachable": false`. Start it without
+  `sudo` to include it.
+- The VBIOS version is only readable while the card is on `amdgpu`, so on the
+  host it is missing during baseline runs. The baseline VM reports it instead.
+- Values that cannot be read are left out instead of stopping `init`.
+
+## Choosing the measurement
+
+`--m NAME` picks what to measure. It runs the tool
+`00-shared-resouces/utility/measurement/measure_<NAME>.py` inside the VMs, and
+saves its rows to `results/amd-r9700/<d-m-yyyy>/<NAME>-baseline.csv` or
+`<NAME>-vgpu-proxy.csv`. Without `--m`, it is `ttft`.
+
+| Name | Tool | Measures |
+|---|---|---|
+| `ttft` | [measure_ttft.py](00-shared-resouces/utility/measurement/measure_ttft.py) | Time to first token, one request at a time |
+
+To add a measurement, put `measure_<NAME>.py` in that folder. It runs in the VM
+with `python3`, and must accept `--csv -`: CSV with a header line on stdout, and
+a summary for people on stderr. Its settings from `config.sh` go in
+`measure_args()` in `run.sh`.
+
+## Running the baseline
+
+```bash
+./run.sh --platform amd-r9700 --m ttft baseline --n 1
+```
+
+It asks for your sudo password once, then does everything else on its own. The
+first run takes about 20 minutes, mostly building llama.cpp.
+
+| Step | What it does |
+|---|---|
+| 1. Clean | Stops the baseline VM and deletes it (`clean_vm.sh`). If the old VM was started with `sudo`, it is cleaned with `sudo` |
+| 2. Start | Creates a new VM (`power_vm.sh start`), then waits for its first boot and the reboot that loads the GPU firmware |
+| 3. Driver | Copies `install_amd_driver.sh` into the VM and runs it. Reboots the VM once more if the GPU is not up |
+| 4. llama.cpp | Copies `load_llamacpp.sh` into the VM, builds llama.cpp, and starts the server in the background (log: `~/llama-server.log` in the VM) |
+| 5. Measure | Copies the measurement tool (`measure_ttft.py` for `--m ttft`) into the VM and runs it with `INPUT_TOKENS`, `OUTPUT_TOKENS` and `SEED` from `config.sh` |
+| 6. Record | Adds its rows to `results/amd-r9700/<d-m-yyyy>/ttft-baseline.csv` (see [Result files](#result-files)) |
+
+Notes:
+
+- **Step 1 deletes the baseline VM and everything installed in it.**
+- Each run adds rows to the day's file, so earlier runs are kept. The summary
+  (mean, p50, p95, p99) is printed but not saved.
+- Use `--dir DIR` to write the result to another folder. Change the VM size
+  with `VM_CPUS` and `VM_MEMORY` (see [Changing the VM size](#changing-the-vm-size)).
+- The VM is started without `sudo`, so it trusts your own ssh key
+  (`~/.ssh/id_ed25519`). You need that key, and `./run.sh ... init` can then
+  read the VM's specs too.
+- The VM and the server keep running afterwards. Stop them with
+  `./01-baseline/power_vm.sh stop`.
+- Only `--n 1` works so far. `REPS` in `config.sh` is not used yet: each run
+  measures once.
+
+## Running the vgpu-proxy sweep
+
+```bash
+./run.sh --platform amd-r9700 --m ttft vgpu-proxy --n "1 2 4"
+```
+
+Without `--n`, it uses `N_LIST` from `config.sh` (1 2 4 6 8 10 12). It asks for
+your sudo password once, and keeps it valid for the whole sweep.
+
+| Step | What it does |
+|---|---|
+| 0. GPU to the host | Stops the baseline VM if it is running (with `sudo` if root started it), then runs `03-vgpu-proxy/return_gpu.sh` (vfio-pci → amdgpu) |
+| Then for each N: | |
+| 1. Stop | Stops all vgpu-proxy VMs and daemons (`terminate_all_vms.sh`). Their disks are kept |
+| 2. Start | Starts VMs 1 to N on the one GPU (`spawn_vms.sh start N`), creating the ones that do not exist yet |
+| 3. llama.cpp | In every VM at once (`run_on_hosts.sh`): waits for first-boot setup, switches apt to the host's Ubuntu mirror, installs llama.cpp where it is missing, and starts the server |
+| 4. Measure | Runs the measurement tool in all N VMs at the same time, and adds every VM's rows to `results/amd-r9700/<d-m-yyyy>/ttft-vgpu-proxy.csv` |
+
+All N and all VMs go into the one file; the `n_vms` and `vm` columns tell them
+apart (see [Result files](#result-files)). It also prints each VM's summary and a
+line over all VMs, which are not saved:
+
+```text
+## all 4 VMs: mean of means 52.3  worst p95 61.0  worst p99 70.2  worst max 75.4
+```
+
+If a VM fails to measure, the run stops; the other VMs' rows are still saved.
+
+### Result files
+
+One file per measurement and environment each day:
+`results/amd-r9700/<d-m-yyyy>/ttft-baseline.csv` and `ttft-vgpu-proxy.csv`. Every
+request is one row, without the warm-up requests. Later runs on the same day
+add rows to the same file; a new run starts again at `tries` 1.
+
+```csv
+tries,ttft,time_stamp,n_vms,vm
+1,43.102,2026-12-10T02:41:15.123Z,1,1
+2,42.871,2026-12-10T02:41:15.321Z,1,1
+```
+
+| Column | Meaning |
+|---|---|
+| `tries` | Request number in this run: 1, 2, 3, ... |
+| `ttft` | Time to first token, in milliseconds |
+| `time_stamp` | When the request was sent, UTC (ISO 8601), from the VM's clock |
+| `n_vms` | How many VMs shared the GPU in this run (always 1 for the baseline) |
+| `vm` | Which VM the row comes from, 1 to `n_vms` |
+
+The first three columns come from the tool; `run.sh` adds `n_vms` and `vm`. If
+the day's file already has other columns (another version of the tool), `run.sh`
+stops instead of mixing them: rename the old file first.
+
+The VM size, VRAM quota and versions are not in the CSV; record them with
+`./run.sh --platform amd-r9700 init`, which writes `vm-spec.json` and the
+others to the same date folder.
+
+Notes:
+
+- The VMs keep their disks between runs, so llama.cpp is built only once in
+  each VM. A new VM builds it the first time it is used (about 10 minutes; new
+  VMs build at the same time). To skip that, install llama.cpp in VM 1 and make
+  it the template (see [03-vgpu-proxy](03-vgpu-proxy/README.md#start-n-vms-on-one-gpu)).
+- VM size, VRAM quota and ring sizes come from `config.sh` (`VM_CPUS`,
+  `VM_MEMORY`, `VRAM_QUOTA_GIB`, `RING_DEPTH`, `RESP_DEPTH`).
+- The VMs and servers keep running afterwards. Stop them with
+  `./03-vgpu-proxy/terminate_all_vms.sh`.
+- Each N is measured once; `REPS` is not used yet.
+
 ## Planned usage
 
 ```bash
@@ -247,6 +403,120 @@ python3 00-shared-resouces/analyze.py results/amd-r9700/<date>-<name>
 ```
 
 Add `--dry-run` to check the settings and print the plan without running it.
+
+## Setting up a machine
+
+Two scripts prepare a machine that owns an AMD GPU, such as the baseline VM
+(Ubuntu 26.04). Each is a single file that needs nothing else from this
+repository: copy it to the machine and run it there as a normal user with `sudo`.
+
+| Script | What it does |
+|---|---|
+| [install_amd_driver.sh](00-shared-resouces/utility/drivers/install_amd_driver.sh) | Installs the GPU firmware and `rocm-smi`, loads `amdgpu`, and gives your user access to the GPU |
+| [load_vllm.sh](00-shared-resouces/utility/vllm/load_vllm.sh) | Installs vLLM with its own ROCm (first run only), then serves the model on port 8000 |
+| [load_llamacpp.sh](00-shared-resouces/utility/llama/load_llamacpp.sh) | Or instead of vLLM: builds llama.cpp and downloads the model as a GGUF file (first run only), then serves it on port 8000 |
+
+```bash
+bash install_amd_driver.sh     # then log out and back in, or reboot if it says so
+rocm-smi                       # the GPU should be listed
+bash load_vllm.sh              # or "bash load_vllm.sh install" to only install
+```
+
+When the server is ready, test it from another shell on the same machine:
+
+```bash
+curl -s localhost:8000/v1/completions -H 'Content-Type: application/json' \
+    -d '{"model": "Qwen/Qwen3.5-0.8B", "prompt": "The capital of France is", "max_tokens": 24, "temperature": 0}'
+```
+
+- vLLM needs about 25 GB of free disk. llama.cpp needs about 5 GB and takes
+  about 10 minutes to build on 4 vCPUs.
+- Use **one** of the two, and the same one in every environment: their results
+  cannot be compared with each other. llama.cpp serves `Qwen3.5-0.8B-Q8_0.gguf`,
+  8-bit like the planned FP8 model but not the same file, and is pinned to
+  version `b12015`, the version tested with vgpu-proxy. Newer GGUF files of
+  this model need a newer llama.cpp.
+- `load_llamacpp.sh` works in vgpu-proxy VMs too. It stops if llama.cpp sees no
+  GPU, because it would otherwise run on the CPU without saying so.
+- Change settings from the environment, for example
+  `PORT=8001 bash load_vllm.sh`. The defaults repeat `config.sh` and
+  `requirements-rocm.lock`; change them together.
+- It serves the original model, not the FP8 copy, which does not exist yet.
+- Do not run the driver script in a vgpu-proxy guest: those have no GPU driver.
+
+### Measuring time to first token
+
+Copy [measure_ttft.py](00-shared-resouces/utility/measurement/measure_ttft.py) to
+the VM and run it there while `load_vllm.sh` or `load_llamacpp.sh` is serving in
+another shell:
+
+```bash
+python3 measure_ttft.py                              # 50 requests, after 5 warm-up requests
+python3 measure_ttft.py --requests 200 --csv ttft.csv
+python3 measure_ttft.py --csv - > ttft.csv            # CSV on stdout, summary on stderr
+```
+
+It sends one request at a time (512 tokens in, 128 out, as in `config.sh`) and
+prints the mean, p50, p95, p99, minimum and maximum. With `--csv` it also writes
+every request (`tries,ttft,time_stamp`, see [Result files](#result-files)). It sends the same prompts
+every run, so `load_llamacpp.sh` turns llama.cpp's prompt cache off: with it on,
+a second run on the same server measures cache hits instead of real prompt
+processing. To measure VMs that share a
+GPU, run it in all of them at the same time. This is a quick check from inside
+the VM; the final results use `vllm bench serve` from the host.
+
+### Starting VMs that share the GPU
+
+[spawn_vms.sh](03-vgpu-proxy/spawn_vms.sh) starts N vgpu-proxy VMs on one GPU.
+See [03-vgpu-proxy](03-vgpu-proxy/README.md#start-n-vms-on-one-gpu).
+
+### Running a script on every VM
+
+[run_on_hosts.sh](00-shared-resouces/utility/remote/run_on_hosts.sh) copies a
+script to many machines over ssh and runs it on all of them at the same time. It
+works with any machines you can log in to with an ssh key, not only these VMs.
+For example, llama.cpp on every running vgpu-proxy VM:
+
+```bash
+cd 03-vgpu-proxy
+R=../00-shared-resouces/utility/remote/run_on_hosts.sh
+LLAMA=../00-shared-resouces/utility/llama/load_llamacpp.sh
+$R -u ubuntu --any-host-key -H "$(./spawn_vms.sh ips)" --detach --wait-port 8000 $LLAMA
+$R -u ubuntu --any-host-key -H "$(./spawn_vms.sh ips)" --stop $LLAMA       # stop the servers
+```
+
+| Option | What it does |
+|---|---|
+| (none) | Run the script on every host, wait, and fail if it failed anywhere |
+| `--detach` | Start it in the background, for servers; its log is `~/<script>.log` on each host |
+| `--wait-port P` | With `--detach`: wait until every host answers on port P (up to 30 min) |
+| `--stop` | Stop what `--detach` started |
+| `-H "hosts"` or `-f file` | The hosts; `user@host` works |
+| `-e NAME=VALUE` | Pass a setting to the script, e.g. `-e PARALLEL=8` |
+| `--any-host-key` | Skip the ssh host key check: for VMs that get recreated, never for real machines |
+
+Output is prefixed with the host's name. `--help` lists every option.
+
+### Changing the VM size
+
+| Setting | Default | Where | Takes effect |
+|---|---|---|---|
+| `VM_CPUS` | `4` | `config.sh` | Next start |
+| `VM_MEMORY` | `8G` | `config.sh` | Next start |
+| `DISK_SIZE` | `60G` | `01-baseline/vm.conf` | Only when the VM is created |
+
+Edit the file to change the default, or set the value for one start of the
+baseline VM:
+
+```bash
+cd 01-baseline
+./power_vm.sh stop
+VM_CPUS=8 VM_MEMORY=16G ./power_vm.sh start
+./ssh_vm.sh "nproc; free -h"       # check the new size
+```
+
+`config.sh` is shared with vgpu-proxy. Use the same size in both environments
+when comparing them (E3 is the exception: see [Experiments](#experiments)).
 
 ## Running on another GPU
 
@@ -281,19 +551,26 @@ workload on NVIDIA yet, because its guests cannot launch CUDA kernels.
   governor and other running VMs with every result.
 
 **Baseline**
-- Bind the card to `vfio-pci` (root). It is alone in its IOMMU group, so no other
+- Bind the card to `vfio-pci`: `01-baseline/steal_gpu.sh` (uses `sudo`;
+  `power_vm.sh start` also does it). It is alone in its IOMMU group, so no other
   device has to move with it.
 - The user running the VM needs access to the card's `/dev/vfio/<group>`.
 - VFIO locks all of the VM's RAM. The locked-memory limit (`ulimit -l`) is
   currently 8 MiB and must be raised above the VM's size.
+- New VMs download Ubuntu packages from the host's mirror (from
+  `/etc/apt/sources.list.d/ubuntu.sources`), because `archive.ubuntu.com` can be
+  very slow from here. Set `APT_MIRROR=` for Ubuntu's default, or
+  `APT_MIRROR=<url>` for another mirror, when the VM is created.
 - The guest needs the `amdgpu` kernel driver and firmware, and must **not** have
   the vgpu-proxy shim or its environment variables.
 
 **vgpu-proxy**
 - Clone it into `03-vgpu-proxy/vgpu-proxy` ([access needed](03-vgpu-proxy/README.md)).
-- Bind the card to `amdgpu` (root).
+- Bind the card to `amdgpu`: stop the baseline VM, then run
+  `03-vgpu-proxy/return_gpu.sh` (uses `sudo`; `run.sh ... vgpu-proxy` does
+  both).
 - Build the daemon and the guest shim from the same commit.
-- Each VM needs a network tap (root, once per boot).
+- Each VM needs a network tap (root, once per boot); `spawn_vms.sh` creates it.
 - Build one template VM with vLLM and the model installed, then create the
   measured VMs as copies of it.
 

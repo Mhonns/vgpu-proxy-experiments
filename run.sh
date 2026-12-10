@@ -1,23 +1,50 @@
 #!/usr/bin/env bash
 # Run one environment on one platform.
 #
-#   ./run.sh --platform amd-r9700 baseline --n "1"
+#   ./run.sh --platform amd-r9700 init                  # record host, VM and driver specs
+#   ./run.sh --platform amd-r9700 --m ttft baseline --n "1"
+#   ./run.sh --platform amd-r9700 --m ttft vgpu-proxy --n "1 2 4 8"
 #   ./run.sh --platform amd-r9700 vgpu-proxy --n "1 2 4 8" --dry-run
 #
-# PLACEHOLDER: checks the settings and prints the plan. Running is not written yet.
+# --m NAME: the measurement, run in the VMs. It is the tool
+# 00-shared-resouces/utility/measurement/measure_<NAME>.py (default: ttft).
+#
+# init writes host-spec.json, vm-spec.json and driver-ver.json to
+# results/<platform>/<d-m-yyyy>/, or to --dir DIR. It does not replace files
+# that already have content unless you add --force.
+#
+# <d-m-yyyy> below is today's date in RESULTS_TZ (config.sh, Asia/Bangkok), not
+# the host's UTC clock.
+#
+# baseline --n 1: deletes the baseline VM, creates a new one, installs the driver
+# and llama.cpp in it, runs the measurement, and adds its rows to
+# results/<platform>/<d-m-yyyy>/<NAME>-baseline.csv. Asks for sudo once.
+#
+# vgpu-proxy --n "1 2 4": stops the baseline VM, gives the GPU to the host, then
+# for each N: stops all vgpu-proxy VMs, starts N, serves llama.cpp in each, runs
+# the measurement in all of them at once, and adds their rows to
+# results/<platform>/<d-m-yyyy>/<NAME>-vgpu-proxy.csv. Without --n: N_LIST in config.sh.
+#
+# CSV columns: the tool's own (ttft: tries, ttft in ms, time_stamp in UTC), then
+# n_vms and vm. Later runs on the same day add rows to the same file. The
+# summary (ttft: mean, p50, p95, p99) is printed only.
 set -euo pipefail
 cd "$(dirname "$0")"
+ROOT="$PWD"
 die() { echo "error: $*" >&2; exit 1; }
-usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,/^set -e/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
 
-platform="" env="" n="" dry=0
+platform="" env="" n="" dry=0 dir="" force=0 measure=ttft
 while (( $# )); do
     case "$1" in
         --platform) platform="${2:-}"; shift 2 || die "--platform needs a name" ;;
         --n) n="${2:-}"; shift 2 || die "--n needs a list" ;;
+        --m|--measure) measure="${2:-}"; shift 2 || die "--m needs a name, such as ttft" ;;
+        --dir) dir="${2:-}"; shift 2 || die "--dir needs a folder" ;;
+        --force) force=1; shift ;;
         --dry-run) dry=1; shift ;;
         -h|--help) usage ;;
-        baseline|vgpu-proxy) env="$1"; shift ;;
+        init|baseline|vgpu-proxy) env="$1"; shift ;;
         *) die "unknown argument: $1" ;;
     esac
 done
@@ -25,16 +52,238 @@ done
 
 source ./config.sh
 [[ -f platforms/$platform.sh ]] || die "no platforms/$platform.sh"
+TOOL="00-shared-resouces/utility/measurement/measure_$measure.py"
+[[ $measure =~ ^[a-z0-9_]+$ && -f $TOOL ]] || die "no measurement '$measure' (no $TOOL). Available: $(ls 00-shared-resouces/utility/measurement/ | sed -n 's/^measure_\(.*\)\.py$/\1/p' | xargs)"
 source "platforms/$platform.sh"
 for v in GPU_NAME GPU_ARCH GPU_VRAM_GIB GPU_PCI; do
     [[ -n ${!v} ]] || die "$v is empty in platforms/$platform.sh"
 done
+
+# ---------------------------------------------------------------------------
+# init: every collector prints "path<TAB>value" lines, and to_json turns them
+# into nested JSON ("cpu/model" -> {"cpu": {"model": ...}}). A value that cannot
+# be read is left out, so a missing tool never stops init.
+# ---------------------------------------------------------------------------
+# Dates for result folders and file names, in RESULTS_TZ (config.sh).
+today() { TZ="$RESULTS_TZ" date +%-d-%-m-%Y; }
+
+# Arguments for each measurement tool, from config.sh. A tool must also take
+# "--csv -": CSV with a header on stdout, its summary on stderr.
+measure_args() {
+    case $measure in
+        ttft) echo --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" --seed "$SEED" ;;
+    esac
+}
+
+# Add one VM's rows to the day's CSV, with n_vms and vm columns.
+append_csv() {  # $1: the tool's CSV, $2: result file, $3: N, $4: VM number
+    local hdr
+    hdr="$(head -n1 "$1"),n_vms,vm"
+    if [[ -s $2 ]]; then
+        [[ $(head -n1 "$2") == "$hdr" ]] || die "$2 has other columns ($(head -n1 "$2")); rename it and run again"
+    else
+        echo "$hdr" > "$2"
+    fi
+    tail -n +2 "$1" | sed "s/\$/,$3,$4/" >> "$2"
+}
+
+kv() { [[ -n ${2:-} ]] && printf '%s\t%s\n' "$1" "$2" || true; }
+first() { "$@" 2>/dev/null | head -n1 || true; }
+num() { [[ ${2:-} =~ ^-?[0-9]+(\.[0-9]+)?$ ]] && printf '%s\t#%s\n' "$1" "$2" || kv "$1" "${2:-}"; }
+
+to_json() {
+    python3 -c '
+import json, sys
+out = {}
+for line in sys.stdin:
+    path, _, value = line.rstrip("\n").partition("\t")
+    if not path:
+        continue
+    if value.startswith("#"):
+        value = float(value[1:]) if "." in value else int(value[1:])
+    elif value in ("true", "false"):
+        value = value == "true"
+    *parents, leaf = path.split("/")
+    node = out
+    for p in parents:
+        node = node.setdefault(p, {})
+    node[leaf] = value
+json.dump(out, sys.stdout, indent=2)
+print()'
+}
+
+lscpu_field() { lscpu 2>/dev/null | awk -F': *' -v k="$1" '$1 == k {print $2; exit}'; }
+script_default() { sed -nE "s/^$2=\"\\\$\{$2:-([^}]*)\}\".*/\1/p" "$1" 2>/dev/null | head -n1; }
+
+collect_host() {
+    kv collected_at "$(date -Iseconds)"
+    kv platform "$platform"
+    kv hostname "$(hostname)"
+    kv os "$(. /etc/os-release && echo "$PRETTY_NAME")"
+    kv kernel "$(uname -r)"
+    kv kernel_cmdline "$(cat /proc/cmdline)"
+    kv board "$(first cat /sys/devices/virtual/dmi/id/board_vendor) $(first cat /sys/devices/virtual/dmi/id/board_name)"
+    kv cpu/model "$(lscpu_field 'Model name')"
+    num cpu/sockets "$(lscpu_field 'Socket(s)')"
+    num cpu/cores_per_socket "$(lscpu_field 'Core(s) per socket')"
+    num cpu/threads_per_core "$(lscpu_field 'Thread(s) per core')"
+    num cpu/threads "$(nproc --all)"
+    num cpu/numa_nodes "$(lscpu_field 'NUMA node(s)')"
+    num cpu/max_mhz "$(lscpu_field 'CPU max MHz')"
+    kv cpu/governor "$(first cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+    num memory/total_gib "$(awk '/^MemTotal:/ {printf "%.1f", $2 / 1048576}' /proc/meminfo)"
+    num memory/hugepages "$(awk '/^HugePages_Total:/ {print $2}' /proc/meminfo)"
+    num iommu_groups "$(find /sys/kernel/iommu_groups -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)"
+    kv kvm "$([[ -e /dev/kvm ]] && echo true || echo false)"
+    # Every AMD/NVIDIA display card, and which one the experiment uses.
+    local d pci
+    for d in /sys/bus/pci/devices/*; do
+        [[ $(cat "$d/class") == 0x03* ]] || continue
+        [[ $(cat "$d/vendor") =~ ^0x(1002|10de)$ ]] || continue
+        pci="$(basename "$d")"
+        local g="gpus/$pci"
+        kv "$g/name" "$(lspci -s "$pci" 2>/dev/null | cut -d' ' -f2- | sed 's/^[^:]*: //')"
+        kv "$g/pci_id" "$(cut -c3- "$d/vendor"):$(cut -c3- "$d/device")"
+        kv "$g/subsystem" "$(cut -c3- "$d/subsystem_vendor"):$(cut -c3- "$d/subsystem_device")"
+        kv "$g/driver" "$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)"
+        num "$g/numa_node" "$(first cat "$d/numa_node")"
+        num "$g/iommu_group" "$(basename "$(readlink "$d/iommu_group" 2>/dev/null)" 2>/dev/null)"
+        kv "$g/link" "$(first cat "$d/current_link_speed") x$(first cat "$d/current_link_width")"
+        kv "$g/link_max" "$(first cat "$d/max_link_speed") x$(first cat "$d/max_link_width")"
+        [[ -r $d/mem_info_vram_total ]] && num "$g/vram_gib" "$(awk '{printf "%.1f", $1 / 1073741824}' "$d/mem_info_vram_total")"
+        kv "$g/used_by_experiment" "$([[ $pci == "$GPU_PCI" ]] && echo true || echo false)"
+    done
+}
+
+# Runs inside a VM over ssh. Same "path<TAB>value" format, paths relative to the VM.
+GUEST_SCRIPT='
+kv() { [ -n "$2" ] && printf "%s\t%s\n" "$1" "$2"; }
+kv os "$(. /etc/os-release && echo "$PRETTY_NAME")"
+kv kernel "$(uname -r)"
+kv vcpus "#$(nproc)"
+kv memory_gib "#$(awk "/^MemTotal:/ {printf \"%.1f\", \$2 / 1048576}" /proc/meminfo)"
+kv disk_gib "#$(df -BG --output=size / | tail -n1 | tr -dc 0-9)"
+kv driver/amdgpu_loaded "$([ -d /sys/module/amdgpu ] && echo true || echo false)"
+kv driver/linux_firmware_amd_graphics "$(dpkg-query -W -f="\${Version}" linux-firmware-amd-graphics 2>/dev/null)"
+kv driver/rocm_smi "$(dpkg-query -W -f="\${Version}" rocm-smi 2>/dev/null)"
+kv driver/hip_runtime "$(dpkg-query -W -f="\${Version}" "libamdhip64-[0-9]*" 2>/dev/null | head -n1)"
+for f in /sys/class/drm/card*/device/vbios_version; do [ -r "$f" ] && kv driver/vbios "$(cat "$f")" && break; done
+kv software/llama_cpp_commit "$(git -C "$HOME/llama.cpp" rev-parse HEAD 2>/dev/null)"
+kv software/vllm "$("$HOME/vllm-venv/bin/python" -c "import vllm; print(vllm.__version__)" 2>/dev/null)"
+kv software/torch "$("$HOME/vllm-venv/bin/python" -c "import torch; print(torch.__version__)" 2>/dev/null)"
+true'
+
+# Prints "<name> <command...>" for each VM that is running now. The baseline VM
+# may belong to root (sudo ./power_vm.sh start), so it is found by its socket path.
+running_vms() {
+    local sock="$ROOT/01-baseline/vms/ch.sock" ip
+    if pgrep -f -- "--api-socket path=$sock" >/dev/null; then
+        ip="$(PLATFORM="$platform" bash -c 'source 01-baseline/vm.conf && echo "$GUEST_IP"')"
+        echo "baseline ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$ROOT/01-baseline/vms/known_hosts ubuntu@$ip"
+    fi
+    local vm_sh="$ROOT/03-vgpu-proxy/vgpu-proxy/vm/vm.sh" i
+    [[ -x $vm_sh ]] || return 0
+    for i in $("$vm_sh" status 2>/dev/null | awk '/running/ {print $2}'); do
+        echo "vgpu-proxy-vm$i $vm_sh --vm $i ssh"
+    done
+}
+
+# Ask each running VM about itself. A VM that does not answer (no ssh key, still
+# booting) is listed as unreachable instead.
+collect_guests() {  # $1: prefix, $2: "vm" for vm-spec fields or "driver" for driver fields
+    local name cmd out
+    while read -r name cmd; do
+        if out="$(timeout 30 $cmd "$GUEST_SCRIPT" </dev/null 2>/dev/null)" && [[ -n $out ]]; then
+            if [[ $2 == driver ]]; then
+                grep -E '^(kernel|driver/|software/)' <<<"$out" | sed "s|^|$1/$name/|"
+            else
+                grep -E '^(os|kernel|vcpus|memory_gib|disk_gib)\b' <<<"$out" | sed "s|^|$1/$name/|"
+            fi
+        else
+            kv "$1/$name/reachable" false
+        fi
+    done < <(running_vms)
+}
+
+collect_vm() {
+    kv collected_at "$(date -Iseconds)"
+    # What the scripts start, from config.sh and 01-baseline/vm.conf.
+    PLATFORM="$platform" bash -c '
+        source 01-baseline/vm.conf
+        printf "baseline/vcpus\t#%s\nbaseline/memory\t%s\nbaseline/disk\t%s\n" "$VM_CPUS" "$VM_MEMORY" "$DISK_SIZE"
+        printf "baseline/gpu\tpassthrough %s (vfio-pci)\n" "$GPU"
+        printf "baseline/tap\t%s\nbaseline/image\t%s\nbaseline/firmware\t%s\n" "$TAP" "$IMAGE_URL" "$FIRMWARE_URL"
+        [[ -n $APT_MIRROR ]] && printf "baseline/apt_mirror\t%s\n" "$APT_MIRROR"
+        true'
+    local vm_sh="03-vgpu-proxy/vgpu-proxy/vm/vm.sh"
+    num vgpu_proxy/vcpus "$VM_CPUS"
+    kv vgpu_proxy/memory "$VM_MEMORY"
+    kv vgpu_proxy/disk "$(sed -nE 's/^DISK_SIZE="\$\{VGPU_DISK_SIZE:-([^}]*)\}".*/\1/p' "$vm_sh" 2>/dev/null)"
+    kv vgpu_proxy/gpu "shared $GPU_PCI ($HOST_DRIVER on the host)"
+    num vgpu_proxy/vram_quota_gib "$VRAM_QUOTA_GIB"
+    num vgpu_proxy/vram_wait_secs "$VRAM_WAIT_SECS"
+    num vgpu_proxy/ring_depth "$RING_DEPTH"
+    num vgpu_proxy/resp_depth "$RESP_DEPTH"
+    # What is running now, as seen from inside each VM.
+    collect_guests running
+}
+
+collect_driver() {
+    kv collected_at "$(date -Iseconds)"
+    local d="/sys/bus/pci/devices/$GPU_PCI" pkg
+    kv host/kernel "$(uname -r)"
+    kv host/gpu_driver_now "$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)"
+    kv host/amdgpu_srcversion "$(first modinfo -F srcversion amdgpu)"
+    kv host/vfio_pci_srcversion "$(first modinfo -F srcversion vfio-pci)"
+    kv host/vbios "$(first cat "$d/vbios_version")"
+    for pkg in linux-firmware-amd-graphics rocm-smi; do
+        kv "host/${pkg//-/_}" "$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null)"
+    done
+    kv host/hip_runtime "$(dpkg-query -W -f='${Version}\n' 'libamdhip64-[0-9]*' 2>/dev/null | grep . | head -n1)"
+    kv host/nvidia_driver "$(first cat /sys/module/nvidia/version)"
+    kv host/cloud_hypervisor "$(first cloud-hypervisor --version | awk '{print $2}')"
+    local repo="03-vgpu-proxy/vgpu-proxy"
+    kv vgpu_proxy/commit "$(git -C "$repo" rev-parse HEAD 2>/dev/null)"
+    kv vgpu_proxy/expected_commit "$VGPU_PROXY_COMMIT"
+    # The versions the setup scripts install, as written in them now.
+    kv pinned/llama_cpp_commit "$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh LLAMA_COMMIT)"
+    kv pinned/llama_model "$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_REPO)/$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_FILE)@$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_REV)"
+    kv pinned/vllm "$(script_default 00-shared-resouces/utility/vllm/load_vllm.sh VLLM_VERSION)"
+    kv pinned/torch "$(script_default 00-shared-resouces/utility/vllm/load_vllm.sh TORCH_VERSION)"
+    kv pinned/vllm_rocm "$(script_default 00-shared-resouces/utility/vllm/load_vllm.sh ROCM_TAG)"
+    # The driver inside each running VM (the baseline VM has its own amdgpu).
+    collect_guests guests driver
+}
+
+init() {
+    command -v python3 >/dev/null || die "init needs python3"
+    dir="${dir:-results/$platform/$(today)}"
+    mkdir -p "$dir"
+    local f
+    if (( ! force )); then
+        for f in host-spec.json vm-spec.json driver-ver.json; do
+            [[ -s $dir/$f ]] && die "$dir/$f already has content; add --force to replace it"
+        done
+    fi
+    echo "writing to $dir/"
+    collect_host | to_json > "$dir/host-spec.json" && echo "  host-spec.json"
+    collect_vm | to_json > "$dir/vm-spec.json" && echo "  vm-spec.json"
+    collect_driver | to_json > "$dir/driver-ver.json" && echo "  driver-ver.json"
+    grep -q '"reachable": false' "$dir/vm-spec.json" \
+        && echo "note: some running VMs did not answer over ssh (no key, or still booting); their own specs are missing"
+    true
+}
+
+if [[ $env == init ]]; then init; exit 0; fi
+
+# ---------------------------------------------------------------------------
 [[ " $ENVIRONMENTS " == *" $env "* ]] || die "$env is not available on $platform"
 n="${n:-$N_LIST}"
 for i in $n; do [[ $i =~ ^[1-9][0-9]*$ ]] || die "--n must be a list of numbers (got '$i')"; done
 
 echo "platform:    $platform ($GPU_NAME, $GPU_VRAM_GIB GiB, $GPU_PCI)"
 echo "environment: $env"
+echo "measurement: $measure ($TOOL) -> ${dir:-results/$platform/$(today)}/$measure-$env.csv"
 echo "model:       $MODEL @ ${MODEL_REV:0:12}"
 echo "repetitions: $REPS"
 for i in $n; do
@@ -42,11 +291,251 @@ for i in $n; do
         ratio=$(awk -v n="$i" -v q="$VRAM_QUOTA_GIB" -v t="$GPU_VRAM_GIB" 'BEGIN { printf "%.2f", n * q / t }')
         echo "  N=$i: $i VMs, quota ratio $ratio"
     else
-        echo "  N=$i: 1 VM, $i vLLM processes"
+        echo "  N=$i: 1 VM, $i llama.cpp servers"
     fi
 done
 (( dry )) && exit 0
 
-# TODO, for each N and repetition: env.sh up, monitor.sh + load.sh, env.sh down,
-# and write results/$platform/<date>-<name>/$env/n<N>/rep<R>/ with meta.json.
-die "running is not implemented yet; use --dry-run"
+# ---------------------------------------------------------------------------
+# baseline: a fresh passthrough VM, the driver, llama.cpp, then TTFT.
+# ---------------------------------------------------------------------------
+B="$ROOT/01-baseline"
+U="$ROOT/00-shared-resouces/utility"
+vm_var() { PLATFORM="$platform" bash -c "source '$B/vm.conf' && echo \"\$$1\""; }
+step() { echo; echo "== $*"; }
+
+vm_ssh() {
+    ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 \
+        -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$VM_DIR/known_hosts" \
+        "ubuntu@$GUEST_IP" "$@"
+}
+copy_in() { vm_ssh "cat > '$2.tmp' && mv '$2.tmp' '$2'" < "$1"; }   # local file -> VM home
+boot_id() { vm_ssh cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
+boots() {  # how many times the VM has booted, 0 if ssh fails
+    local c
+    c="$(vm_ssh "c=\$(sudo journalctl --list-boots --no-pager 2>/dev/null | grep -c '[0-9a-f]\{32\}'); echo \$c" 2>/dev/null)" || c=0
+    [[ $c =~ ^[0-9]+$ ]] && echo "$c" || echo 0
+}
+
+wait_ssh() {  # $1: seconds
+    local end=$(( SECONDS + $1 ))
+    until vm_ssh true 2>/dev/null; do
+        (( SECONDS < end )) || die "no ssh to $GUEST_IP after $1 s; see $VM_DIR/serial.log"
+        sleep 5
+    done
+}
+
+# Wait until the VM has booted again: ssh answers with another boot id.
+wait_reboot() {  # $1: boot id before, $2: seconds
+    local end=$(( SECONDS + $2 )) id
+    while :; do
+        id="$(boot_id)" || true
+        [[ -n $id && $id != "$1" ]] && return 0
+        (( SECONDS < end )) || die "the VM did not reboot within $2 s; see $VM_DIR/serial.log"
+        sleep 5
+    done
+}
+
+clean_baseline() {
+    # The VM may belong to root (sudo ./power_vm.sh start). Then only root can stop it
+    # and delete its files.
+    local pid owner sudo=()
+    pid="$(pgrep -f -- "--api-socket path=$VM_DIR/ch.sock" | head -n1)" || true
+    owner="$([[ -n $pid ]] && ps -o uid= -p "$pid" | tr -d ' ')" || true
+    if [[ -n $owner && $owner != "$UID" ]] || { [[ -e $VM_DIR ]] && find "$VM_DIR" ! -user "$UID" -print -quit | grep -q .; }; then
+        echo "the old VM belongs to another user (root?); cleaning it with sudo"
+        sudo=(sudo env PLATFORM="$platform")
+    fi
+    "${sudo[@]}" "$B/clean_vm.sh"
+}
+
+run_baseline() {
+    [[ $n == 1 ]] || die "baseline: only --n 1 is written so far (one llama.cpp server in the VM)"
+    VM_DIR="$(vm_var VM_DIR)" GUEST_IP="$(vm_var GUEST_IP)"
+    [[ -n $(vm_var HOST_IP) ]] || die "tap $(vm_var TAP) does not exist or has no address; see 01-baseline in README.md"
+    local out_dir="${dir:-results/$platform/$(today)}"
+    local out="$out_dir/$measure-baseline.csv" tmp id
+    mkdir -p "$out_dir"
+    sudo -v || die "needs sudo (to clean the old VM and move the GPU to vfio-pci)"
+
+    step "1/6 clean the baseline VM"
+    clean_baseline
+
+    step "2/6 start the baseline VM ($VM_CPUS vCPUs, $VM_MEMORY RAM)"
+    "$B/power_vm.sh" start
+    # First boot: cloud-init installs the GPU firmware, then reboots once. That
+    # boot can be over before ssh first answers, so count boots in the journal.
+    echo "waiting for the VM to boot, install the GPU firmware and reboot..."
+    wait_ssh 900
+    local end=$(( SECONDS + 900 ))
+    until (( $(boots) >= 2 )); do
+        (( SECONDS < end )) || die "the VM did not reboot after its first boot; see $VM_DIR/serial.log"
+        sleep 5
+    done
+    wait_ssh 300
+    vm_ssh cloud-init status --wait >/dev/null 2>&1 || true   # exits 2 on warnings: fine
+
+    step "3/6 install the GPU driver"
+    copy_in "$U/drivers/install_amd_driver.sh" install_amd_driver.sh
+    vm_ssh bash install_amd_driver.sh
+    if ! vm_ssh test -e /dev/kfd; then
+        echo "the GPU is not up yet; rebooting the VM"
+        id="$(boot_id)"
+        vm_ssh sudo systemctl reboot || true
+        wait_reboot "$id" 600
+        vm_ssh test -e /dev/kfd || die "still no /dev/kfd in the VM; check: ./01-baseline/ssh_vm.sh 'sudo dmesg | grep amdgpu'"
+    fi
+
+    step "4/6 install llama.cpp and start the server (the first build takes about 10 min)"
+    copy_in "$U/llama/load_llamacpp.sh" load_llamacpp.sh
+    vm_ssh bash load_llamacpp.sh install
+    vm_ssh 'setsid nohup bash load_llamacpp.sh > llama-server.log 2>&1 < /dev/null & echo $! > llama-server.pid'
+    local end=$(( SECONDS + 300 ))
+    until vm_ssh "curl -sf --noproxy '*' http://127.0.0.1:8000/health" >/dev/null 2>&1; do
+        if (( SECONDS >= end )) || ! vm_ssh 'kill -0 $(cat llama-server.pid)' 2>/dev/null; then
+            vm_ssh tail -n 20 llama-server.log >&2 || true
+            die "llama-server did not come up; log in the VM: ~/llama-server.log"
+        fi
+        sleep 3
+    done
+    echo "llama-server is up"
+
+    step "5/6 measure: $measure"
+    copy_in "$ROOT/$TOOL" "${TOOL##*/}"
+    tmp="$(mktemp)"
+    # CSV on stdout, the summary on stderr (shown here).
+    vm_ssh python3 "${TOOL##*/}" $(measure_args) --csv - > "$tmp" \
+        || { rm -f "$tmp"; die "${TOOL##*/} failed"; }
+    [[ $(wc -l < "$tmp") -ge 2 ]] || { rm -f "$tmp"; die "${TOOL##*/} wrote no rows"; }
+
+    step "6/6 record the result"
+    append_csv "$tmp" "$out" 1 1
+    echo "added $(( $(wc -l < "$tmp") - 1 )) rows to $out"
+    rm -f "$tmp"
+    echo "The VM and llama-server are still running. Stop with: ./01-baseline/power_vm.sh stop"
+}
+
+# ---------------------------------------------------------------------------
+# vgpu-proxy: for each N, N VMs share the GPU, each with its own llama.cpp
+# server, and all of them measure TTFT at the same time.
+# ---------------------------------------------------------------------------
+V="$ROOT/03-vgpu-proxy"
+VM_SH="$V/vgpu-proxy/vm/vm.sh"
+
+# The VMs are recreated often, so their host keys are not checked (local taps only).
+v_ssh() {  # $1: guest IP, then the command
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        "ubuntu@$1" "${@:2}"
+}
+on_all() { "$U/remote/run_on_hosts.sh" -u ubuntu --any-host-key -H "$ips" "$@"; }
+guest_ip() { "$VM_SH" --vm "$1" net | grep -oE 'at [0-9.]+' | cut -c4-; }
+
+# The baseline VM holds the GPU through vfio-pci; it may belong to root.
+stop_baseline() {
+    local sock="$B/vms/ch.sock" pid owner
+    pid="$(pgrep -f -- "--api-socket path=$sock" | head -n1)" || true
+    [[ -n $pid ]] || return 0
+    owner="$(ps -o uid= -p "$pid" | tr -d ' ')"
+    echo "stopping the baseline VM"
+    if [[ $owner == "$UID" ]]; then "$B/power_vm.sh" stop
+    else sudo env PLATFORM="$platform" "$B/power_vm.sh" stop; fi
+}
+
+# Runs in each VM before llama.cpp: wait for cloud-init, and use the host's Ubuntu
+# mirror (archive.ubuntu.com can be very slow from here).
+PREP_SCRIPT='
+set -e
+cloud-init status --wait >/dev/null 2>&1 || true
+if [ -n "$APT_MIRROR" ] && grep -q "archive.ubuntu.com" /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null; then
+    sudo sed -i "s|http://archive.ubuntu.com/ubuntu/\?|$APT_MIRROR|" /etc/apt/sources.list.d/ubuntu.sources
+    echo "apt mirror: $APT_MIRROR"
+fi
+'
+
+run_vgpu() {
+    [[ -x $VM_SH ]] || die "missing $VM_SH (clone vgpu-proxy, see 03-vgpu-proxy/README.md)"
+    local out_dir="${dir:-results/$platform/$(today)}"
+    local out="$out_dir/$measure-vgpu-proxy.csv" mirror prep tmpd N i ip ips fail p pids rows
+    local tool="${TOOL##*/}"
+    mkdir -p "$out_dir"
+    mirror="$(vm_var APT_MIRROR)"
+    prep="$(mktemp)"; printf '%s' "$PREP_SCRIPT" > "$prep"
+    sudo -v || die "needs sudo (to move the GPU to amdgpu and create the VMs' networks)"
+    # Keep sudo valid for the whole sweep: later N need new taps.
+    ( while kill -0 $$ 2>/dev/null; do sudo -n -v 2>/dev/null; sleep 60; done ) &
+
+    step "0 give the GPU to the host (amdgpu)"
+    stop_baseline
+    "$V/return_gpu.sh"
+
+    for N in $n; do
+        step "N=$N 1/4 stop all vgpu-proxy VMs"
+        "$V/terminate_all_vms.sh"
+
+        step "N=$N 2/4 start $N VMs sharing GPU $GPU_PCI ($VM_CPUS vCPUs, $VM_MEMORY RAM, $VRAM_QUOTA_GIB GiB VRAM quota each)"
+        "$V/spawn_vms.sh" start "$N"
+        ips=""
+        for (( i = 1; i <= N; i++ )); do ips+="$(guest_ip "$i") "; done
+
+        step "N=$N 3/4 install llama.cpp where it is missing, then start the servers (a new VM takes about 10 min)"
+        on_all -e APT_MIRROR="$mirror" "$prep"
+        on_all "$U/llama/load_llamacpp.sh" install
+        on_all --detach --wait-port 8000 --wait-secs 300 "$U/llama/load_llamacpp.sh"
+
+        step "N=$N 4/4 measure: $measure, in all $N VMs at the same time"
+        tmpd="$(mktemp -d)"            # each VM's CSV (stdout), summary (stderr) and exit code
+        i=0 pids=()
+        for ip in $ips; do
+            v_ssh "$ip" "cat > $tool" < "$ROOT/$TOOL"
+        done
+        for ip in $ips; do
+            i=$(( i + 1 ))
+            { v_ssh "$ip" python3 "$tool" $(measure_args) --csv - > "$tmpd/$i.csv" 2> "$tmpd/$i.txt"
+              echo $? > "$tmpd/$i.rc"; } &
+            pids+=($!)
+        done
+        for p in "${pids[@]}"; do wait "$p" || true; done
+
+        # Record: every VM's rows go into the day's file. The summaries are only printed.
+        fail=0 rows=0 i=0
+        for ip in $ips; do
+            i=$(( i + 1 ))
+            echo "## VM $i ($ip)"
+            cat "$tmpd/$i.txt"
+            if [[ $(cat "$tmpd/$i.rc") == 0 && $(wc -l < "$tmpd/$i.csv") -ge 2 ]]; then
+                append_csv "$tmpd/$i.csv" "$out" "$N" "$i"
+                rows=$(( rows + $(wc -l < "$tmpd/$i.csv") - 1 ))
+            else
+                fail=1
+            fi
+        done
+        [[ $measure != ttft ]] || summary "$tmpd" "$N"
+        rm -rf "$tmpd"
+        echo "added $rows rows to $out"
+        (( ! fail )) || die "$tool failed in at least one VM (see above); the others' rows are saved"
+    done
+    rm -f "$prep"
+    echo "The VMs and llama-servers are still running. Stop with: ./03-vgpu-proxy/terminate_all_vms.sh"
+}
+
+# Over all VMs: the mean of the means, and the worst p95, p99 and max.
+summary() {  # $1: output folder, $2: N
+    cat "$1"/*.txt | awk -v n="$2" '
+        /^TTFT ms:/ {
+            for (i = 3; i < NF; i += 2) v[$i] = $(i + 1)
+            k++; sum += v["mean"]
+            if (v["p95"] > p95) p95 = v["p95"]
+            if (v["p99"] > p99) p99 = v["p99"]
+            if (v["max"] > mx) mx = v["max"]
+        }
+        END {
+            if (k) printf "## all %d VMs: mean of means %.1f  worst p95 %.1f  worst p99 %.1f  worst max %.1f\n", k, sum / k, p95, p99, mx
+            if (k < n) printf "## %d of %d VMs gave no result\n", n - k, n
+        }'
+}
+
+case $env in
+    baseline) run_baseline ;;
+    vgpu-proxy) run_vgpu ;;
+esac
