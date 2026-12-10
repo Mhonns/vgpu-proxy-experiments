@@ -3,6 +3,7 @@
 # Works in the baseline VM and in vgpu-proxy VMs.
 #   ./load_llamacpp.sh            install if needed, then serve on port 8000
 #   ./load_llamacpp.sh install    install only
+#   ./load_llamacpp.sh version    the build and model in use, and whether they match the pins
 # Override from the environment, e.g. PORT=8001 ./load_llamacpp.sh
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
@@ -13,15 +14,23 @@ GPU_ARCH="${GPU_ARCH:-gfx1201}"                  # R9700; the VM cannot detect i
 MODEL_REPO="${MODEL_REPO:-unsloth/Qwen3.5-0.8B-GGUF}"
 MODEL_FILE="${MODEL_FILE:-Qwen3.5-0.8B-Q8_0.gguf}"
 MODEL_REV="${MODEL_REV:-6ab461498e2023f6e3c1baea90a8f0fe38ab64d0}"   # newer GGUFs need a newer llama.cpp; set MODEL_REV=main with another MODEL_REPO
+MODEL_SHA256="${MODEL_SHA256-0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c}"   # empty: no check (for another model)
 CTX="${CTX:-2048}"                               # tokens per request: prompt + output
 PARALLEL="${PARALLEL:-4}"                        # requests served at the same time
 PORT="${PORT:-8000}"                             # same as vLLM, so measure_ttft.py needs no --port
 DIR="${DIR:-$HOME/llama.cpp}"
 BIN="$DIR/build/bin/llama-server"
 MODEL="$DIR/models/$MODEL_FILE"
+# What an install was made from. A different one means rebuild and download again,
+# so every VM, old or new, serves exactly the pinned build and model.
+PIN="llama_cpp=$LLAMA_COMMIT gpu=$GPU_ARCH model=$MODEL_REPO/$MODEL_FILE@$MODEL_REV"
 
 install() {
-    if [[ -f $DIR/.installed ]]; then return; fi
+    [[ -f $DIR/.installed && $(cat "$DIR/.installed") == "$PIN" ]] && return
+    if [[ -e $DIR/.installed ]]; then
+        echo "installed from other pins ($(cat "$DIR/.installed")); installing again" >&2
+        rm -rf "$DIR/build" "$MODEL" "$DIR/.installed"
+    fi
     (( $(df --output=avail -BG "$HOME" | tail -1 | tr -dc 0-9) >= 5 )) || die "need 5 GB free in $HOME"
     sudo apt-get update
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake git curl \
@@ -41,9 +50,23 @@ install() {
     mkdir -p "$DIR/models"
     [[ -f $MODEL ]] || {
         curl -fL# -o "$MODEL.part" "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/$MODEL_FILE"
+        [[ -z $MODEL_SHA256 ]] || echo "$MODEL_SHA256  $MODEL.part" | sha256sum -c --quiet \
+            || { rm -f "$MODEL.part"; die "$MODEL_FILE does not match MODEL_SHA256"; }
         mv "$MODEL.part" "$MODEL"
     }
-    touch "$DIR/.installed"                                    # last: marks the install as complete
+    echo "$PIN" > "$DIR/.installed"                            # last: marks the install as complete
+}
+
+# One line: what is installed. Exit 1 if it is not exactly the pins.
+version() {
+    [[ -x $BIN && -f $MODEL ]] || die "not installed"
+    local commit sha ok=0
+    commit="$(git -C "$DIR" rev-parse HEAD)"
+    sha="$(sha256sum "$MODEL" | cut -d' ' -f1)"
+    echo "llama_cpp=$commit model=$MODEL_REPO/$MODEL_FILE@$MODEL_REV sha256=$sha"
+    [[ $commit == "$LLAMA_COMMIT" && $(cat "$DIR/.installed" 2>/dev/null) == "$PIN" ]] || { echo "error: not installed from the current pins ($PIN); run: $0 install" >&2; ok=1; }
+    [[ -z $MODEL_SHA256 || $sha == "$MODEL_SHA256" ]] || { echo "error: the model is not the pinned file (sha256 $MODEL_SHA256)" >&2; ok=1; }
+    return $ok
 }
 
 serve() {
@@ -60,5 +83,6 @@ serve() {
 case "${1:-}" in
     "") install; serve ;;
     install) install; echo "installed in $DIR" ;;
-    *) sed -n '2,6p' "$0" | sed 's/^# //'; exit 1 ;;
+    version) version ;;
+    *) sed -n '2,7p' "$0" | sed 's/^# //'; exit 1 ;;
 esac

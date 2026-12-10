@@ -377,6 +377,16 @@ The first three columns come from the tool; `run.sh` adds `n_vms` and `vm`. If
 the day's file already has other columns (another version of the tool), `run.sh`
 stops instead of mixing them: rename the old file first.
 
+**Same build and model in both.** The baseline and vgpu-proxy runs both use
+`load_llamacpp.sh`, which pins the llama.cpp commit, the GGUF model (repo,
+revision and sha256) and the server flags. Before measuring, `run.sh` runs
+`load_llamacpp.sh version` in every VM. It stops if a VM serves anything
+other than the pinned build and model. It also adds a line per VM to
+`llama-build.txt` in the date folder (the commit and model sha256), so you can
+see that both CSVs come from the same build and model. A VM installed from
+other pins (for example a vgpu-proxy VM from before a pin change) is rebuilt
+the next time `install` runs.
+
 The VM size, VRAM quota and versions are not in the CSV; record them with
 `./run.sh --platform amd-r9700 init`, which writes `vm-spec.json` and the
 others to the same date folder.
@@ -438,6 +448,9 @@ curl -s localhost:8000/v1/completions -H 'Content-Type: application/json' \
   this model need a newer llama.cpp.
 - `load_llamacpp.sh` works in vgpu-proxy VMs too. It stops if llama.cpp sees no
   GPU, because it would otherwise run on the CPU without saying so.
+- It checks the downloaded model against `MODEL_SHA256`, and rebuilds when the
+  install was made from other pins. `bash load_llamacpp.sh version` prints the
+  build and model in use, and exits 1 if they are not the pins.
 - Change settings from the environment, for example
   `PORT=8001 bash load_vllm.sh`. The defaults repeat `config.sh` and
   `requirements-rocm.lock`; change them together.

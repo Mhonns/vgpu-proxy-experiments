@@ -69,6 +69,11 @@ today() { TZ="$RESULTS_TZ" date +%-d-%-m-%Y; }
 
 # Arguments for each measurement tool, from config.sh. A tool must also take
 # "--csv -": CSV with a header on stdout, its summary on stderr.
+# Record the llama.cpp build and model a VM serves, in the day's folder.
+# load_llamacpp.sh version fails if they are not the pins, so baseline and
+# vgpu-proxy always measure the same build and the same model file.
+# $1 env, $2 N, $3 VM, $4 its version line
+record_build() { echo "$(date -u +%FT%TZ) $1 n_vms=$2 vm=$3 $4" >> "$out_dir/llama-build.txt"; }
 measure_args() {
     case $measure in
         ttft) echo --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" --seed "$SEED" ;;
@@ -284,7 +289,7 @@ for i in $n; do [[ $i =~ ^[1-9][0-9]*$ ]] || die "--n must be a list of numbers 
 echo "platform:    $platform ($GPU_NAME, $GPU_VRAM_GIB GiB, $GPU_PCI)"
 echo "environment: $env"
 echo "measurement: $measure ($TOOL) -> ${dir:-results/$platform/$(today)}/$measure-$env.csv"
-echo "model:       $MODEL @ ${MODEL_REV:0:12}"
+echo "llama.cpp:   $(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh LLAMA_COMMIT | cut -c1-12), model $(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_FILE) (same in every VM; checked before measuring)"
 echo "repetitions: $REPS"
 for i in $n; do
     if [[ $env == vgpu-proxy ]]; then
@@ -399,6 +404,10 @@ run_baseline() {
         sleep 3
     done
     echo "llama-server is up"
+    local build
+    build="$(vm_ssh bash load_llamacpp.sh version)" || die "the VM does not serve the pinned llama.cpp and model (see above)"
+    echo "$build"
+    record_build baseline 1 1 "$build"
 
     step "5/6 measure: $measure"
     copy_in "$ROOT/$TOOL" "${TOOL##*/}"
@@ -456,7 +465,7 @@ fi
 run_vgpu() {
     [[ -x $VM_SH ]] || die "missing $VM_SH (clone vgpu-proxy, see 03-vgpu-proxy/README.md)"
     local out_dir="${dir:-results/$platform/$(today)}"
-    local out="$out_dir/$measure-vgpu-proxy.csv" mirror prep tmpd N i ip ips fail p pids rows
+    local out="$out_dir/$measure-vgpu-proxy.csv" mirror prep tmpd N i ip ips fail p pids rows build
     local tool="${TOOL##*/}"
     mkdir -p "$out_dir"
     mirror="$(vm_var APT_MIRROR)"
@@ -482,6 +491,14 @@ run_vgpu() {
         on_all -e APT_MIRROR="$mirror" "$prep"
         on_all "$U/llama/load_llamacpp.sh" install
         on_all --detach --wait-port 8000 --wait-secs 300 "$U/llama/load_llamacpp.sh"
+        i=0
+        for ip in $ips; do                        # run_on_hosts.sh left the script in each home folder
+            i=$(( i + 1 ))
+            build="$(v_ssh "$ip" bash load_llamacpp.sh version)" \
+                || die "VM $i ($ip) does not serve the pinned llama.cpp and model (see above)"
+            echo "VM $i: $build"
+            record_build vgpu-proxy "$N" "$i" "$build"
+        done
 
         step "N=$N 4/4 measure: $measure, in all $N VMs at the same time"
         tmpd="$(mktemp -d)"            # each VM's CSV (stdout), summary (stderr) and exit code
