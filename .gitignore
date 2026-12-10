@@ -1,6 +1,9 @@
 # vgpu-proxy is not public yet: clone it here, never commit it
 /03-vgpu-proxy/vgpu-proxy/
 
+# The baseline VM: disk, images, logs
+/01-baseline/vms/
+
 # Model weights and VM images
 *.safetensors
 *.gguf

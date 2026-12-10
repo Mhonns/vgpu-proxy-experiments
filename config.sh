@@ -11,12 +11,16 @@ INPUT_TOKENS="${INPUT_TOKENS:-512}"          # proposed
 OUTPUT_TOKENS="${OUTPUT_TOKENS:-128}"        # proposed
 SEED="${SEED:-0}"
 
+# Result folders and file names use this time zone's date and time (the host
+# clock is UTC). The time_stamp column in the CSV files stays UTC.
+RESULTS_TZ="${RESULTS_TZ:-Asia/Bangkok}"
+
 # Sweep
 N_LIST="${N_LIST:-1 2 4 6 8 10 12}"          # VMs (baseline: vLLM processes in one VM)
 REPS="${REPS:-3}"
 
 # Each VM
-VM_CPUS="${VM_CPUS:-2}"                      # proposed
+VM_CPUS="${VM_CPUS:-4}"                      # proposed
 VM_MEMORY="${VM_MEMORY:-8G}"                 # proposed
 VRAM_QUOTA_GIB="${VRAM_QUOTA_GIB:-8}"        # vgpu-proxy only
 VRAM_WAIT_SECS="${VRAM_WAIT_SECS:-60}"       # vgpu-proxy only; then "does not fit"
