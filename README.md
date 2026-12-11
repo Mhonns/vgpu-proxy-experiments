@@ -286,6 +286,12 @@ saves its rows to `results/amd-r9700/<d-m-yyyy>/<NAME>-baseline.csv` or
 |---|---|---|
 | `ttft` | [measure_ttft.py](00-shared-resouces/utility/measurement/measure_ttft.py) | Time to first token, one request at a time |
 
+The baseline with N > 1 also needs `measure_<NAME>_ports.py`, which runs the same
+measurement on N servers (ports) at once. For `ttft` that is
+[measure_ttft_ports.py](00-shared-resouces/utility/measurement/measure_ttft_ports.py).
+It runs `measure_ttft.py` once per port and adds a `server` column. It is not a
+measurement of its own, so `--m ttft_ports` is refused.
+
 To add a measurement, put `measure_<NAME>.py` in that folder. It runs in the VM
 with `python3`, and must accept `--csv -`: CSV with a header line on stdout, and
 a summary for people on stderr. Its settings from `config.sh` go in
@@ -295,19 +301,28 @@ a summary for people on stderr. Its settings from `config.sh` go in
 
 ```bash
 ./run.sh --platform amd-r9700 --m ttft baseline --n 1
+./run.sh --platform amd-r9700 --m ttft baseline --n "1 2 4 8"   # N servers in the one VM
 ```
 
 It asks for your sudo password once, then does everything else on its own. The
 first run takes about 20 minutes, mostly building llama.cpp.
+
+With N > 1, the one passthrough VM runs N llama.cpp servers (ports 8000 to
+8000+N-1) that share its GPU, and all are measured at once. This is the
+baseline's version of N vgpu-proxy VMs: it shows how much TTFT grows just from
+sharing the GPU, so the difference to vgpu-proxy at the same N is what
+vgpu-proxy itself adds. All N servers and their clients share the one VM's
+`VM_CPUS`, while each vgpu-proxy VM has its own; give the baseline VM more
+vCPUs for large N if the CPU becomes the limit.
 
 | Step | What it does |
 |---|---|
 | 1. Clean | Stops the baseline VM and deletes it (`clean_vm.sh`). If the old VM was started with `sudo`, it is cleaned with `sudo` |
 | 2. Start | Creates a new VM (`power_vm.sh start`), then waits for its first boot and the reboot that loads the GPU firmware |
 | 3. Driver | Copies `install_amd_driver.sh` into the VM and runs it. Reboots the VM once more if the GPU is not up |
-| 4. llama.cpp | Copies `load_llamacpp.sh` into the VM, builds llama.cpp, and starts the server in the background (log: `~/llama-server.log` in the VM) |
-| 5. Measure | Copies the measurement tool (`measure_ttft.py` for `--m ttft`) into the VM and runs it with `INPUT_TOKENS`, `OUTPUT_TOKENS` and `SEED` from `config.sh` |
-| 6. Record | Adds its rows to `results/amd-r9700/<d-m-yyyy>/ttft-baseline.csv` (see [Result files](#result-files)) |
+| 4. llama.cpp | Copies `load_llamacpp.sh` into the VM, builds llama.cpp, and checks it is the pinned build and model |
+| 5. Servers (each N) | Stops any servers, then starts N of them in the background on ports 8000 and up (logs: `~/llama-server-<port>.log` in the VM) |
+| 6. Measure and record (each N) | Runs the tool on every server at once (`measure_ttft.py` for N = 1, `measure_ttft_ports.py` for N > 1) with `INPUT_TOKENS`, `OUTPUT_TOKENS` and `SEED` from `config.sh`, and adds the rows to `results/amd-r9700/<d-m-yyyy>/ttft-baseline.csv`, with `n_vms` = N and `vm` = the server (see [Result files](#result-files)). If a server fails, the others' rows are kept and the run stops |
 
 Notes:
 
@@ -370,8 +385,8 @@ tries,ttft,time_stamp,n_vms,vm
 | `tries` | Request number in this run: 1, 2, 3, ... |
 | `ttft` | Time to first token, in milliseconds |
 | `time_stamp` | When the request was sent, UTC (ISO 8601), from the VM's clock |
-| `n_vms` | How many VMs shared the GPU in this run (always 1 for the baseline) |
-| `vm` | Which VM the row comes from, 1 to `n_vms` |
+| `n_vms` | How many VMs shared the GPU in this run (baseline: how many llama.cpp servers shared it in the one VM) |
+| `vm` | Which VM the row comes from, 1 to `n_vms` (baseline: which server, port 8000 + vm - 1) |
 
 The first three columns come from the tool; `run.sh` adds `n_vms` and `vm`. If
 the day's file already has other columns (another version of the tool), `run.sh`

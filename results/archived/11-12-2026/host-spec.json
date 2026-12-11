@@ -1,0 +1,50 @@
+{
+  "collected_at": "2026-12-10T17:24:07+00:00",
+  "platform": "amd-r9700",
+  "hostname": "gpu-dev2",
+  "os": "Ubuntu 26.04.1 LTS",
+  "kernel": "7.0.0-44-generic",
+  "kernel_cmdline": "BOOT_IMAGE=/boot/vmlinuz-7.0.0-44-generic root=UUID=5a325615-868b-417d-99db-e021b18712d3 ro crashkernel=2G-4G:320M,4G-32G:512M,32G-64G:1024M,64G-128G:2048M,128G-:4096M",
+  "board": "Supermicro H13SSL-N",
+  "cpu": {
+    "model": "AMD EPYC 9124 16-Core Processor",
+    "sockets": 1,
+    "cores_per_socket": 16,
+    "threads_per_core": 2,
+    "threads": 32,
+    "numa_nodes": 1,
+    "max_mhz": 3713.1509,
+    "governor": "schedutil"
+  },
+  "memory": {
+    "total_gib": 247.2,
+    "hugepages": 0
+  },
+  "iommu_groups": 58,
+  "kvm": true,
+  "gpus": {
+    "0000:04:00.0": {
+      "name": "Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon AI PRO R9700] (rev c0)",
+      "pci_id": "1002:7551",
+      "subsystem": "1458:242f",
+      "driver": "amdgpu",
+      "numa_node": 0,
+      "iommu_group": 41,
+      "link": "32.0 GT/s PCIe x16",
+      "link_max": "32.0 GT/s PCIe x16",
+      "vram_gib": 31.9,
+      "used_by_experiment": true
+    },
+    "0000:43:00.0": {
+      "name": "Advanced Micro Devices, Inc. [AMD/ATI] Navi 48 [Radeon AI PRO R9700] (rev c0)",
+      "pci_id": "1002:7551",
+      "subsystem": "148c:2443",
+      "driver": "vfio-pci",
+      "numa_node": 0,
+      "iommu_group": 55,
+      "link": "32.0 GT/s PCIe x16",
+      "link_max": "32.0 GT/s PCIe x16",
+      "used_by_experiment": false
+    }
+  }
+}
