@@ -3,6 +3,7 @@
 #
 #   ./run.sh --platform amd-r9700 init                  # record host, VM and driver specs
 #   ./run.sh --platform amd-r9700 --m ttft baseline --n "1"
+#   ./run.sh --platform amd-r9700 --m ttft baseline --n "1 2 4 8"
 #   ./run.sh --platform amd-r9700 --m ttft vgpu-proxy --n "1 2 4 8"
 #   ./run.sh --platform amd-r9700 vgpu-proxy --n "1 2 4 8" --dry-run
 #
@@ -16,9 +17,12 @@
 # <d-m-yyyy> below is today's date in RESULTS_TZ (config.sh, Asia/Bangkok), not
 # the host's UTC clock.
 #
-# baseline --n 1: deletes the baseline VM, creates a new one, installs the driver
-# and llama.cpp in it, runs the measurement, and adds its rows to
-# results/<platform>/<d-m-yyyy>/<NAME>-baseline.csv. Asks for sudo once.
+# baseline --n "1 2 4": deletes the baseline VM, creates a new one, installs the
+# driver and llama.cpp in it, then for each N: starts N llama.cpp servers in the
+# VM (ports 8000 to 8000+N-1, all on the one passthrough GPU), runs the
+# measurement against all of them at once, and adds their rows to
+# results/<platform>/<d-m-yyyy>/<NAME>-baseline.csv. N > 1 needs the tool
+# measure_<NAME>_ports.py. Asks for sudo once.
 #
 # vgpu-proxy --n "1 2 4": stops the baseline VM, gives the GPU to the host, then
 # for each N: stops all vgpu-proxy VMs, starts N, serves llama.cpp in each, runs
@@ -26,7 +30,7 @@
 # results/<platform>/<d-m-yyyy>/<NAME>-vgpu-proxy.csv. Without --n: N_LIST in config.sh.
 #
 # CSV columns: the tool's own (ttft: tries, ttft in ms, time_stamp in UTC), then
-# n_vms and vm. Later runs on the same day add rows to the same file. The
+# n_vms and vm (baseline: the number of servers, and which server). Later runs on the same day add rows to the same file. The
 # summary (ttft: mean, p50, p95, p99) is printed only.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -53,7 +57,9 @@ done
 source ./config.sh
 [[ -f platforms/$platform.sh ]] || die "no platforms/$platform.sh"
 TOOL="00-shared-resouces/utility/measurement/measure_$measure.py"
-[[ $measure =~ ^[a-z0-9_]+$ && -f $TOOL ]] || die "no measurement '$measure' (no $TOOL). Available: $(ls 00-shared-resouces/utility/measurement/ | sed -n 's/^measure_\(.*\)\.py$/\1/p' | xargs)"
+# measure_<NAME>_ports.py is the same measurement on several ports (baseline, N > 1).
+[[ $measure =~ ^[a-z0-9_]+$ && $measure != *_ports && -f $TOOL ]] || die "no measurement '$measure' (no $TOOL). Available: $(ls 00-shared-resouces/utility/measurement/ | sed -n 's/^measure_\(.*\)\.py$/\1/p' | grep -v '_ports$' | xargs)"
+PORTS_TOOL="${TOOL%.py}_ports.py"
 source "platforms/$platform.sh"
 for v in GPU_NAME GPU_ARCH GPU_VRAM_GIB GPU_PCI; do
     [[ -n ${!v} ]] || die "$v is empty in platforms/$platform.sh"
@@ -90,6 +96,16 @@ append_csv() {  # $1: the tool's CSV, $2: result file, $3: N, $4: VM number
         echo "$hdr" > "$2"
     fi
     tail -n +2 "$1" | sed "s/\$/,$3,$4/" >> "$2"
+}
+# Like append_csv, for a ports tool's CSV: its last column (server) becomes vm.
+append_csv_server() {  # $1 tool CSV, $2 result file, $3 N
+    local hdr; hdr="$(head -n1 "$1" | sed 's/,[^,]*$//'),n_vms,vm"
+    if [[ -s $2 ]]; then
+        [[ $(head -n1 "$2") == "$hdr" ]] || die "$2 has other columns ($(head -n1 "$2")); rename it and run again"
+    else
+        echo "$hdr" > "$2"
+    fi
+    tail -n +2 "$1" | awk -F, -v OFS=, -v n="$3" '{ s = $NF; NF--; print $0, n, s }' >> "$2"
 }
 
 kv() { [[ -n ${2:-} ]] && printf '%s\t%s\n' "$1" "$2" || true; }
@@ -354,12 +370,35 @@ clean_baseline() {
     "${sudo[@]}" "$B/clean_vm.sh"
 }
 
+# Stop every llama-server in the VM, then start $1 of them on ports 8000 and up,
+# and wait until all answer. Each is load_llamacpp.sh with its own PORT and log.
+start_servers() {
+    local N=$1 port end
+    vm_ssh 'pkill -x llama-server; for _ in $(seq 30); do pgrep -x llama-server >/dev/null || exit 0; sleep 1; done; pkill -9 -x llama-server; sleep 1' || true
+    for (( port = 8000; port < 8000 + N; port++ )); do
+        vm_ssh "PORT=$port setsid nohup bash load_llamacpp.sh > llama-server-$port.log 2>&1 < /dev/null & echo \$! > llama-server-$port.pid"
+    done
+    end=$(( SECONDS + 300 ))
+    for (( port = 8000; port < 8000 + N; port++ )); do
+        until vm_ssh "curl -sf --noproxy '*' http://127.0.0.1:$port/health" >/dev/null 2>&1; do
+            if (( SECONDS >= end )) || ! vm_ssh "kill -0 \$(cat llama-server-$port.pid)" 2>/dev/null; then
+                vm_ssh tail -n 20 "llama-server-$port.log" >&2 || true
+                die "llama-server on port $port did not come up; log in the VM: ~/llama-server-$port.log"
+            fi
+            sleep 3
+        done
+    done
+    echo "$N llama-server(s) are up"
+}
+
 run_baseline() {
-    [[ $n == 1 ]] || die "baseline: only --n 1 is written so far (one llama.cpp server in the VM)"
+    for i in $n; do
+        (( i == 1 )) || [[ -f $ROOT/$PORTS_TOOL ]] || die "baseline --n $i needs ${PORTS_TOOL##*/} (the $measure measurement on several ports)"
+    done
     VM_DIR="$(vm_var VM_DIR)" GUEST_IP="$(vm_var GUEST_IP)"
     [[ -n $(vm_var HOST_IP) ]] || die "tap $(vm_var TAP) does not exist or has no address; see 01-baseline in README.md"
     local out_dir="${dir:-results/$platform/$(today)}"
-    local out="$out_dir/$measure-baseline.csv" tmp id
+    local out="$out_dir/$measure-baseline.csv" tmp id build
     mkdir -p "$out_dir"
     sudo -v || die "needs sudo (to clean the old VM and move the GPU to vfio-pci)"
 
@@ -391,37 +430,37 @@ run_baseline() {
         vm_ssh test -e /dev/kfd || die "still no /dev/kfd in the VM; check: ./01-baseline/ssh_vm.sh 'sudo dmesg | grep amdgpu'"
     fi
 
-    step "4/6 install llama.cpp and start the server (the first build takes about 10 min)"
+    step "4/6 install llama.cpp (the first build takes about 10 min)"
     copy_in "$U/llama/load_llamacpp.sh" load_llamacpp.sh
     vm_ssh bash load_llamacpp.sh install
-    vm_ssh 'setsid nohup bash load_llamacpp.sh > llama-server.log 2>&1 < /dev/null & echo $! > llama-server.pid'
-    local end=$(( SECONDS + 300 ))
-    until vm_ssh "curl -sf --noproxy '*' http://127.0.0.1:8000/health" >/dev/null 2>&1; do
-        if (( SECONDS >= end )) || ! vm_ssh 'kill -0 $(cat llama-server.pid)' 2>/dev/null; then
-            vm_ssh tail -n 20 llama-server.log >&2 || true
-            die "llama-server did not come up; log in the VM: ~/llama-server.log"
-        fi
-        sleep 3
-    done
-    echo "llama-server is up"
-    local build
-    build="$(vm_ssh bash load_llamacpp.sh version)" || die "the VM does not serve the pinned llama.cpp and model (see above)"
+    build="$(vm_ssh bash load_llamacpp.sh version)" || die "the VM does not have the pinned llama.cpp and model (see above)"
     echo "$build"
-    record_build baseline 1 1 "$build"
-
-    step "5/6 measure: $measure"
     copy_in "$ROOT/$TOOL" "${TOOL##*/}"
-    tmp="$(mktemp)"
-    # CSV on stdout, the summary on stderr (shown here).
-    vm_ssh python3 "${TOOL##*/}" $(measure_args) --csv - > "$tmp" \
-        || { rm -f "$tmp"; die "${TOOL##*/} failed"; }
-    [[ $(wc -l < "$tmp") -ge 2 ]] || { rm -f "$tmp"; die "${TOOL##*/} wrote no rows"; }
+    [[ ! -f $ROOT/$PORTS_TOOL ]] || copy_in "$ROOT/$PORTS_TOOL" "${PORTS_TOOL##*/}"
 
-    step "6/6 record the result"
-    append_csv "$tmp" "$out" 1 1
-    echo "added $(( $(wc -l < "$tmp") - 1 )) rows to $out"
-    rm -f "$tmp"
-    echo "The VM and llama-server are still running. Stop with: ./01-baseline/power_vm.sh stop"
+    local N
+    for N in $n; do
+        step "N=$N 5/6 start $N llama.cpp server(s) on ports 8000-$(( 8000 + N - 1 )), all on the one GPU"
+        start_servers "$N"
+        record_build baseline "$N" "1-$N" "$build"
+
+        step "N=$N 6/6 measure: $measure, on all $N server(s) at the same time"
+        tmp="$(mktemp)"
+        # CSV on stdout, the summary on stderr (shown here). A failed server's rows
+        # are left out by the ports tool; the others are still recorded.
+        local rc=0
+        if (( N == 1 )); then
+            vm_ssh python3 "${TOOL##*/}" $(measure_args) --csv - > "$tmp" || rc=$?
+            [[ $(wc -l < "$tmp") -lt 2 ]] || append_csv "$tmp" "$out" 1 1
+        else
+            vm_ssh python3 "${PORTS_TOOL##*/}" --ports "8000-$(( 8000 + N - 1 ))" $(measure_args) --csv - > "$tmp" || rc=$?
+            [[ $(wc -l < "$tmp") -lt 2 ]] || append_csv_server "$tmp" "$out" "$N"
+        fi
+        echo "added $(( $(wc -l < "$tmp") > 0 ? $(wc -l < "$tmp") - 1 : 0 )) rows to $out"
+        rm -f "$tmp"
+        (( rc == 0 )) || die "$measure failed on at least one server (see above); the others' rows are saved. Logs in the VM: ~/llama-server-<port>.log"
+    done
+    echo "The VM and its $N llama-server(s) are still running. Stop with: ./01-baseline/power_vm.sh stop"
 }
 
 # ---------------------------------------------------------------------------
@@ -508,8 +547,9 @@ run_vgpu() {
         done
         for ip in $ips; do
             i=$(( i + 1 ))
-            { v_ssh "$ip" python3 "$tool" $(measure_args) --csv - > "$tmpd/$i.csv" 2> "$tmpd/$i.txt"
-              echo $? > "$tmpd/$i.rc"; } &
+            # "|| rc=$?": with set -e a failure would end this subshell before it writes the rc file.
+            { rc=0; v_ssh "$ip" python3 "$tool" $(measure_args) --csv - > "$tmpd/$i.csv" 2> "$tmpd/$i.txt" || rc=$?
+              echo "$rc" > "$tmpd/$i.rc"; } &
             pids+=($!)
         done
         for p in "${pids[@]}"; do wait "$p" || true; done
@@ -520,7 +560,7 @@ run_vgpu() {
             i=$(( i + 1 ))
             echo "## VM $i ($ip)"
             cat "$tmpd/$i.txt"
-            if [[ $(cat "$tmpd/$i.rc") == 0 && $(wc -l < "$tmpd/$i.csv") -ge 2 ]]; then
+            if [[ $(cat "$tmpd/$i.rc" 2>/dev/null) == 0 && $(wc -l < "$tmpd/$i.csv") -ge 2 ]]; then
                 append_csv "$tmpd/$i.csv" "$out" "$N" "$i"
                 rows=$(( rows + $(wc -l < "$tmpd/$i.csv") - 1 ))
             else
