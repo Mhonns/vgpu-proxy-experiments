@@ -1,0 +1,23 @@
+{
+  "collected_at": "2026-12-10T19:48:33+00:00",
+  "baseline": {
+    "vcpus": 2,
+    "memory": "4G",
+    "disk": "60G",
+    "gpu": "passthrough 0000:04:00.0 (vfio-pci)",
+    "tap": "vgpu-tap1",
+    "image": "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img",
+    "firmware": "https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd",
+    "apt_mirror": "http://mirror.cmkl.ac.th/ubuntu/"
+  },
+  "vgpu_proxy": {
+    "vcpus": 2,
+    "memory": "4G",
+    "disk": "60G",
+    "gpu": "shared 0000:04:00.0 (amdgpu on the host)",
+    "vram_quota_gib": 8,
+    "vram_wait_secs": 60,
+    "ring_depth": 8192,
+    "resp_depth": 8192
+  }
+}

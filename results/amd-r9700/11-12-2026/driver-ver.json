@@ -1,5 +1,5 @@
 {
-  "collected_at": "2026-12-10T19:48:34+00:00",
+  "collected_at": "2026-12-11T08:13:10+00:00",
   "host": {
     "kernel": "7.0.0-44-generic",
     "gpu_driver_now": "amdgpu",
@@ -21,5 +21,87 @@
     "vllm": "0.34.0",
     "torch": "2.13.0",
     "vllm_rocm": "rocm100"
+  },
+  "guests": {
+    "vgpu-proxy-vm1": {
+      "kernel": "7.0.0-48-generic",
+      "driver": {
+        "amdgpu_loaded": false,
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-proxy-vm2": {
+      "kernel": "7.0.0-48-generic",
+      "driver": {
+        "amdgpu_loaded": false,
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-proxy-vm3": {
+      "kernel": "7.0.0-48-generic",
+      "driver": {
+        "amdgpu_loaded": false,
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-proxy-vm4": {
+      "kernel": "7.0.0-48-generic",
+      "driver": {
+        "amdgpu_loaded": false,
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-proxy-vm5": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "amdgpu_loaded": false,
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-proxy-vm6": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "amdgpu_loaded": false,
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-proxy-vm7": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "amdgpu_loaded": false,
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-proxy-vm8": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "amdgpu_loaded": false,
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    }
   }
 }
