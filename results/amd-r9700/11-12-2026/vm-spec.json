@@ -1,8 +1,8 @@
 {
-  "collected_at": "2026-12-10T19:48:33+00:00",
+  "collected_at": "2026-12-11T08:13:09+00:00",
   "baseline": {
-    "vcpus": 4,
-    "memory": "8G",
+    "vcpus": 16,
+    "memory": "32G",
     "disk": "60G",
     "gpu": "passthrough 0000:04:00.0 (vfio-pci)",
     "tap": "vgpu-tap1",
@@ -11,8 +11,8 @@
     "apt_mirror": "http://mirror.cmkl.ac.th/ubuntu/"
   },
   "vgpu_proxy": {
-    "vcpus": 4,
-    "memory": "8G",
+    "vcpus": 2,
+    "memory": "4G",
     "disk": "60G",
     "gpu": "shared 0000:04:00.0 (amdgpu on the host)",
     "vram_quota_gib": 8,

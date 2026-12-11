@@ -63,6 +63,8 @@ prepare_gpu() {
 }
 
 start() {
+    [[ $VM_CPUS =~ ^[1-9][0-9]*$ ]] || die "VM_CPUS must be a number of vCPUs (got '$VM_CPUS')"
+    [[ $VM_MEMORY =~ ^[1-9][0-9]*[MG]$ ]] || die "VM_MEMORY needs a unit, such as 32G or 4096M (got '$VM_MEMORY'; a bare number is bytes)"
     ! running || die "already running"
     [[ -n $HOST_IP ]] || die "$TAP does not exist or has no address"
     [[ $(cat "/sys/class/net/$TAP/carrier" 2>/dev/null) != 1 ]] || die "$TAP is in use by another VM; stop it first"

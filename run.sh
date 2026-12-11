@@ -5,6 +5,7 @@
 #   ./run.sh --platform amd-r9700 --m ttft baseline --n "1"
 #   ./run.sh --platform amd-r9700 --m ttft baseline --n "1 2 4 8"
 #   ./run.sh --platform amd-r9700 --m ttft vgpu-proxy --n "1 2 4 8"
+#   ./run.sh --platform amd-r9700 --m ttft container --n "1 2 4 8"
 #   ./run.sh --platform amd-r9700 vgpu-proxy --n "1 2 4 8" --dry-run
 #
 # --m NAME: the measurement, run in the VMs. It is the tool
@@ -29,6 +30,12 @@
 # the measurement in all of them at once, and adds their rows to
 # results/<platform>/<d-m-yyyy>/<NAME>-vgpu-proxy.csv. Without --n: N_LIST in config.sh.
 #
+# container --n "1 2 4": stops the baseline VM, gives the GPU to the host, builds
+# the container image if it is missing, then for each N: stops all containers,
+# starts N rootless podman containers (one llama.cpp each, ports 8000 and up),
+# runs the measurement in all of them at once, and adds their rows to
+# results/<platform>/<d-m-yyyy>/<NAME>-container.csv (n_vms and vm: containers).
+#
 # CSV columns: the tool's own (ttft: tries, ttft in ms, time_stamp in UTC), then
 # n_vms and vm (baseline: the number of servers, and which server). Later runs on the same day add rows to the same file. The
 # summary (ttft: mean, p50, p95, p99) is printed only.
@@ -48,7 +55,7 @@ while (( $# )); do
         --force) force=1; shift ;;
         --dry-run) dry=1; shift ;;
         -h|--help) usage ;;
-        init|baseline|vgpu-proxy) env="$1"; shift ;;
+        init|baseline|container|vgpu-proxy) env="$1"; shift ;;
         *) die "unknown argument: $1" ;;
     esac
 done
@@ -61,6 +68,8 @@ TOOL="00-shared-resouces/utility/measurement/measure_$measure.py"
 [[ $measure =~ ^[a-z0-9_]+$ && $measure != *_ports && -f $TOOL ]] || die "no measurement '$measure' (no $TOOL). Available: $(ls 00-shared-resouces/utility/measurement/ | sed -n 's/^measure_\(.*\)\.py$/\1/p' | grep -v '_ports$' | xargs)"
 PORTS_TOOL="${TOOL%.py}_ports.py"
 source "platforms/$platform.sh"
+[[ $VM_CPUS =~ ^[1-9][0-9]*$ ]] || die "VM_CPUS must be a number of vCPUs (got '$VM_CPUS')"
+[[ $VM_MEMORY =~ ^[1-9][0-9]*[MG]$ ]] || die "VM_MEMORY needs a unit, such as 32G or 4096M (got '$VM_MEMORY'; a bare number is bytes)"
 for v in GPU_NAME GPU_ARCH GPU_VRAM_GIB GPU_PCI; do
     [[ -n ${!v} ]] || die "$v is empty in platforms/$platform.sh"
 done
@@ -203,11 +212,20 @@ running_vms() {
         echo "baseline ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$ROOT/01-baseline/vms/known_hosts ubuntu@$ip"
     fi
     local vm_sh="$ROOT/03-vgpu-proxy/vgpu-proxy/vm/vm.sh" i
-    [[ -x $vm_sh ]] || return 0
-    for i in $("$vm_sh" status 2>/dev/null | awk '/running/ {print $2}'); do
-        echo "vgpu-proxy-vm$i $vm_sh --vm $i ssh"
+    if [[ -x $vm_sh ]]; then
+        for i in $("$vm_sh" status 2>/dev/null | awk '/running/ {print $2}'); do
+            echo "vgpu-proxy-vm$i $vm_sh --vm $i ssh"
+        done
+    fi
+    # Containers of 02-container-env: the same script, run with bash -c.
+    local podman name
+    podman="$(ctr_var PODMAN)"
+    command -v "$podman" >/dev/null || return 0
+    for name in $("$podman" ps --filter "label=$(ctr_var LABEL)" --format '{{.Names}}' 2>/dev/null); do
+        echo "$name $podman exec $name bash -c"
     done
 }
+ctr_var() { PLATFORM="$platform" bash -c "source '$ROOT/02-container-env/container.conf' && echo \"\$$1\""; }
 
 # Ask each running VM about itself. A VM that does not answer (no ssh key, still
 # booting) is listed as unreachable instead.
@@ -215,6 +233,8 @@ collect_guests() {  # $1: prefix, $2: "vm" for vm-spec fields or "driver" for dr
     local name cmd out
     while read -r name cmd; do
         if out="$(timeout 30 $cmd "$GUEST_SCRIPT" </dev/null 2>/dev/null)" && [[ -n $out ]]; then
+            # A container sees the host's /sys: its amdgpu and VBIOS are the host's, maybe of the other card.
+            [[ $cmd != *" exec "* ]] || out="$(grep -vE '^driver/(amdgpu_loaded|vbios)' <<<"$out")"
             if [[ $2 == driver ]]; then
                 grep -E '^(kernel|driver/|software/)' <<<"$out" | sed "s|^|$1/$name/|"
             else
@@ -245,8 +265,14 @@ collect_vm() {
     num vgpu_proxy/vram_wait_secs "$VRAM_WAIT_SECS"
     num vgpu_proxy/ring_depth "$RING_DEPTH"
     num vgpu_proxy/resp_depth "$RESP_DEPTH"
-    # What is running now, as seen from inside each VM.
-    collect_guests running
+    num container/cpus "$VM_CPUS"
+    kv container/memory "$VM_MEMORY"
+    kv container/image "$(ctr_var IMAGE)"
+    kv container/gpu "shared $GPU_PCI ($HOST_DRIVER on the host): /dev/kfd + $(PLATFORM="$platform" bash -c "source '$ROOT/02-container-env/container.conf' && render_node" 2>/dev/null)"
+    kv container/vram_quota "none"
+    kv container/network "host, ports from $(ctr_var BASE_PORT)"
+    # What is running now, as seen from inside each VM and container.
+    collect_guests running vm
 }
 
 collect_driver() {
@@ -266,6 +292,14 @@ collect_driver() {
     local repo="03-vgpu-proxy/vgpu-proxy"
     kv vgpu_proxy/commit "$(git -C "$repo" rev-parse HEAD 2>/dev/null)"
     kv vgpu_proxy/expected_commit "$VGPU_PROXY_COMMIT"
+    local podman image
+    podman="$(ctr_var PODMAN)" image="$(ctr_var IMAGE)"
+    if command -v "$podman" >/dev/null; then
+        kv container/podman "$(first "$podman" --version | awk '{print $NF}')"
+        kv container/oci_runtime "$(first "$podman" info --format '{{.Host.OCIRuntime.Name}} {{.Host.OCIRuntime.Version}}' | head -n1)"
+        kv container/image "$image"
+        kv container/image_id "$(first "$podman" image inspect -f '{{.Id}}' "$image")"
+    fi
     # The versions the setup scripts install, as written in them now.
     kv pinned/llama_cpp_commit "$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh LLAMA_COMMIT)"
     kv pinned/llama_model "$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_REPO)/$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_FILE)@$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_REV)"
@@ -311,6 +345,8 @@ for i in $n; do
     if [[ $env == vgpu-proxy ]]; then
         ratio=$(awk -v n="$i" -v q="$VRAM_QUOTA_GIB" -v t="$GPU_VRAM_GIB" 'BEGIN { printf "%.2f", n * q / t }')
         echo "  N=$i: $i VMs, quota ratio $ratio"
+    elif [[ $env == container ]]; then
+        echo "  N=$i: $i containers on the host's $HOST_DRIVER, no VRAM limit"
     else
         echo "  N=$i: 1 VM, $i llama.cpp servers"
     fi
@@ -513,8 +549,9 @@ run_vgpu() {
     # Keep sudo valid for the whole sweep: later N need new taps.
     ( while kill -0 $$ 2>/dev/null; do sudo -n -v 2>/dev/null; sleep 60; done ) &
 
-    step "0 give the GPU to the host (amdgpu)"
+    step "0 give the GPU to the host (amdgpu), and stop the containers that share it"
     stop_baseline
+    ! command -v "$(ctr_var PODMAN)" >/dev/null || "$ROOT/02-container-env/terminate_all_containers.sh"
     "$V/return_gpu.sh"
 
     for N in $n; do
@@ -576,9 +613,80 @@ run_vgpu() {
     echo "The VMs and llama-servers are still running. Stop with: ./03-vgpu-proxy/terminate_all_vms.sh"
 }
 
-# Over all VMs: the mean of the means, and the worst p95, p99 and max.
-summary() {  # $1: output folder, $2: N
-    cat "$1"/*.txt | awk -v n="$2" '
+# ---------------------------------------------------------------------------
+# container: for each N, N rootless podman containers share the GPU through the
+# host's amdgpu, each with its own llama.cpp server on port 8000 + I - 1, and all
+# of them measure at the same time from inside.
+# ---------------------------------------------------------------------------
+C="$ROOT/02-container-env"
+
+run_container() {
+    local podman out_dir out tmpd N i name port fail p pids rows build
+    local tool="${TOOL##*/}"
+    podman="$(ctr_var PODMAN)"
+    command -v "$podman" >/dev/null || die "podman is not installed; see 02-container-env/README.md"
+    out_dir="${dir:-results/$platform/$(today)}"
+    out="$out_dir/$measure-container.csv"
+    mkdir -p "$out_dir"
+
+    step "0 give the GPU to the host ($HOST_DRIVER), and stop the vgpu-proxy VMs that share it"
+    stop_baseline                              # may ask for sudo, if root started it
+    [[ ! -d $V/vgpu-proxy ]] || "$V/terminate_all_vms.sh"      # their disks are kept
+    "$V/return_gpu.sh"                         # asks for sudo only if the GPU is on vfio-pci
+
+    step "1 build the container image if it is missing (about 10 min)"
+    "$C/build_image.sh"
+
+    for N in $n; do
+        step "N=$N 1/3 stop all containers"
+        "$C/terminate_all_containers.sh"
+
+        step "N=$N 2/3 start $N containers sharing GPU $GPU_PCI ($VM_CPUS CPUs, $VM_MEMORY RAM each)"
+        "$C/spawn_containers.sh" start "$N"
+        for (( i = 1; i <= N; i++ )); do
+            name="$(PLATFORM="$platform" bash -c "source '$C/container.conf' && name_of $i")"
+            build="$("$podman" exec "$name" bash load_llamacpp.sh version)" \
+                || die "container $i does not serve the pinned llama.cpp and model (see above); rebuild: ./02-container-env/build_image.sh --force"
+            echo "container $i: $build"
+            record_build container "$N" "$i" "$build"
+        done
+
+        step "N=$N 3/3 measure: $measure, in all $N containers at the same time"
+        tmpd="$(mktemp -d)"            # each container's CSV (stdout), summary (stderr) and exit code
+        pids=()
+        for (( i = 1; i <= N; i++ )); do
+            name="$(PLATFORM="$platform" bash -c "source '$C/container.conf' && name_of $i")"
+            port="$(PLATFORM="$platform" bash -c "source '$C/container.conf' && port_of $i")"
+            # The tools are mounted read-only at /opt/measure (spawn_containers.sh).
+            { rc=0; "$podman" exec "$name" python3 "/opt/measure/$tool" --port "$port" $(measure_args) --csv - \
+                  > "$tmpd/$i.csv" 2> "$tmpd/$i.txt" || rc=$?
+              echo "$rc" > "$tmpd/$i.rc"; } &
+            pids+=($!)
+        done
+        for p in "${pids[@]}"; do wait "$p" || true; done
+
+        fail=0 rows=0
+        for (( i = 1; i <= N; i++ )); do
+            echo "## container $i"
+            cat "$tmpd/$i.txt"
+            if [[ $(cat "$tmpd/$i.rc" 2>/dev/null) == 0 && $(wc -l < "$tmpd/$i.csv") -ge 2 ]]; then
+                append_csv "$tmpd/$i.csv" "$out" "$N" "$i"
+                rows=$(( rows + $(wc -l < "$tmpd/$i.csv") - 1 ))
+            else
+                fail=1
+            fi
+        done
+        [[ $measure != ttft ]] || summary "$tmpd" "$N" containers
+        rm -rf "$tmpd"
+        echo "added $rows rows to $out"
+        (( ! fail )) || die "$tool failed in at least one container (see above); the others' rows are saved"
+    done
+    echo "The containers and llama-servers are still running. Stop with: ./02-container-env/terminate_all_containers.sh"
+}
+
+# Over all VMs (or containers): the mean of the means, and the worst p95, p99 and max.
+summary() {  # $1: output folder, $2: N, $3: what they are (default VMs)
+    cat "$1"/*.txt | awk -v n="$2" -v what="${3:-VMs}" '
         /^TTFT ms:/ {
             for (i = 3; i < NF; i += 2) v[$i] = $(i + 1)
             k++; sum += v["mean"]
@@ -587,12 +695,13 @@ summary() {  # $1: output folder, $2: N
             if (v["max"] > mx) mx = v["max"]
         }
         END {
-            if (k) printf "## all %d VMs: mean of means %.1f  worst p95 %.1f  worst p99 %.1f  worst max %.1f\n", k, sum / k, p95, p99, mx
-            if (k < n) printf "## %d of %d VMs gave no result\n", n - k, n
+            if (k) printf "## all %d %s: mean of means %.1f  worst p95 %.1f  worst p99 %.1f  worst max %.1f\n", k, what, sum / k, p95, p99, mx
+            if (k < n) printf "## %d of %d %s gave no result\n", n - k, n, what
         }'
 }
 
 case $env in
     baseline) run_baseline ;;
+    container) run_container ;;
     vgpu-proxy) run_vgpu ;;
 esac

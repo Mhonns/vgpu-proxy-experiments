@@ -16,13 +16,13 @@ SEED="${SEED:-0}"
 RESULTS_TZ="${RESULTS_TZ:-Asia/Bangkok}"
 
 # Sweep
-N_LIST="${N_LIST:-1 2 4 6 8 10 12}"          # VMs (baseline: vLLM processes in one VM)
+N_LIST="${N_LIST:-1 2 3 4 5 6 7 8}"          # VMs (baseline: vLLM processes in one VM)
 REPS="${REPS:-3}"
 
 # Each VM
-VM_CPUS="${VM_CPUS:-4}"                      # proposed
-VM_MEMORY="${VM_MEMORY:-8G}"                 # proposed
-VRAM_QUOTA_GIB="${VRAM_QUOTA_GIB:-8}"        # vgpu-proxy only
+VM_CPUS="${VM_CPUS:-2}"                      # proposed
+VM_MEMORY="${VM_MEMORY:-4G}"                 # proposed
+VRAM_QUOTA_GIB="${VRAM_QUOTA_GIB:-4}"        # vgpu-proxy only
 VRAM_WAIT_SECS="${VRAM_WAIT_SECS:-60}"       # vgpu-proxy only; then "does not fit"
 
 # vgpu-proxy SPSC rings (README.md, "SPSC ring architecture")

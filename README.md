@@ -11,9 +11,10 @@ time compared with a VM that has the GPU to itself.
 
 > **Status: draft.** The design below is proposed and there are no results yet.
 > `run.sh` can record the machine's specs (`init`), run the baseline with one
-> server (`baseline --n 1`), run the vgpu-proxy sweep (`vgpu-proxy --n ...`), and
-> print the plan (`--dry-run`). Both runs measure TTFT with llama.cpp from inside
-> the VMs; the vLLM load generator is not written yet.
+> server (`baseline --n 1`), run the vgpu-proxy sweep (`vgpu-proxy --n ...`),
+> run N containers on the same GPU (`container --n ...`, not run yet), and
+> print the plan (`--dry-run`). All runs measure TTFT with llama.cpp from inside
+> the VMs or containers; the vLLM load generator is not written yet.
 >
 > **vgpu-proxy is not public yet.** See [03-vgpu-proxy](03-vgpu-proxy/README.md).
 
@@ -48,7 +49,9 @@ Baseline                          vgpu-proxy
 Passthrough gives the whole card to one VM, so the baseline has no 2-VM or 8-VM
 result. It is the reference that every vgpu-proxy result is compared with.
 
-**Later:** containers ([02-container-env](02-container-env/)), and AvA
+**Next:** containers ([02-container-env](02-container-env/README.md)) share the
+GPU with no virtualization, as a reference for what VM isolation costs.
+**Later:** AvA
 ([04-ava](04-ava/)) and virtio-nvgpu ([05-virtio](05-virtio/)) on an NVIDIA GPU.
 
 ## SPSC ring architecture
@@ -186,7 +189,7 @@ Files marked `*` are placeholders, and `+` do not exist yet.
 vgpu-proxy-experiments/
 ├── README.md
 ├── config.sh                      the experiment: same on every GPU
-├── run.sh                         records the specs (init); runs the baseline and the vgpu-proxy sweep
+├── run.sh                         records the specs (init); runs the baseline, container and vgpu-proxy sweeps
 ├── platforms/
 │   ├── amd-r9700.sh               GPU details: PCI address, driver, VRAM
 │   └── nvidia-xxxx.sh *           to fill in when the card is known
@@ -202,7 +205,8 @@ vgpu-proxy-experiments/
 │       ├── vllm/load_vllm.sh               install vLLM and serve the model
 │       ├── llama/load_llamacpp.sh          build llama.cpp and serve the model (GGUF)
 │       ├── remote/run_on_hosts.sh          run a script on many machines at once over ssh
-│       └── measurement/measure_ttft.py     time to first token, run in the VM
+│       ├── measurement/measure_ttft.py     time to first token, run in the VM
+│       └── visualization/latency.py        mean TTFT by N: vgpu-proxy, baseline processes, containers
 ├── 01-baseline/
 │   ├── vm.conf                    VM settings: GPU, tap, disk size
 │   ├── power_vm.sh                start (creates it the first time) or stop the VM
@@ -211,7 +215,15 @@ vgpu-proxy-experiments/
 │   ├── clean_vm.sh                delete the VM and all its files
 │   ├── env.sh *                   vLLM servers in the passthrough VM
 │   └── vms/                       the VM's files (ignored by git)
-├── 02-container-env/              later
+├── 02-container-env/              rootless podman containers sharing the GPU on amdgpu (scaffold, not run yet)
+│   ├── README.md                  what it is and how to run it
+│   ├── container.conf             settings: podman, image, ports, the card's render node
+│   ├── Containerfile              Ubuntu 26.04 + ROCm userspace + llama.cpp and the model (load_llamacpp.sh)
+│   ├── build_image.sh             build the image once
+│   ├── spawn_containers.sh        start N containers on one GPU, one llama.cpp each
+│   ├── terminate_all_containers.sh stop and remove all of them
+│   ├── env.sh *                   vLLM servers in those containers
+│   └── isolation/ *               E4 tests
 ├── 03-vgpu-proxy/
 │   ├── README.md                  how to get vgpu-proxy
 │   ├── return_gpu.sh              move the GPU from vfio-pci back to amdgpu, for vgpu-proxy
@@ -350,7 +362,7 @@ your sudo password once, and keeps it valid for the whole sweep.
 
 | Step | What it does |
 |---|---|
-| 0. GPU to the host | Stops the baseline VM if it is running (with `sudo` if root started it), then runs `03-vgpu-proxy/return_gpu.sh` (vfio-pci → amdgpu) |
+| 0. GPU to the host | Stops the baseline VM if it is running (with `sudo` if root started it) and the containers of `02-container-env` (if podman is installed), then runs `03-vgpu-proxy/return_gpu.sh` (vfio-pci → amdgpu) |
 | Then for each N: | |
 | 1. Stop | Stops all vgpu-proxy VMs and daemons (`terminate_all_vms.sh`). Their disks are kept |
 | 2. Start | Starts VMs 1 to N on the one GPU (`spawn_vms.sh start N`), creating the ones that do not exist yet |
@@ -417,6 +429,32 @@ Notes:
 - The VMs and servers keep running afterwards. Stop them with
   `./03-vgpu-proxy/terminate_all_vms.sh`.
 - Each N is measured once; `REPS` is not used yet.
+
+## Running the container sweep
+
+```bash
+./run.sh --platform amd-r9700 --m ttft container --n "1 2 4"
+```
+
+N rootless podman containers share the GPU through the host's `amdgpu`, with
+no VM and no proxy (see [02-container-env](02-container-env/README.md)). It needs
+podman (`sudo apt install podman`). It asks for sudo only to stop a baseline VM
+that root started, or to move the GPU off `vfio-pci`.
+
+| Step | What it does |
+|---|---|
+| 0. GPU to the host | Stops the baseline VM and all vgpu-proxy VMs (their disks are kept), then runs `return_gpu.sh` |
+| 1. Image | Builds the container image if it does not exist (`build_image.sh`, about 10 min, once) |
+| Then for each N: | |
+| 1. Stop | Stops and removes all containers (`terminate_all_containers.sh`) |
+| 2. Start | Starts containers 1 to N (`spawn_containers.sh start N`) on ports 8000 to 8000+N-1, each with `VM_CPUS` CPUs and `VM_MEMORY` RAM, and checks each sees exactly one GPU. Then checks each serves the pinned llama.cpp and model, and adds a line per container to `llama-build.txt` |
+| 3. Measure | Runs the tool inside all N containers at the same time, and adds their rows to `results/amd-r9700/<d-m-yyyy>/ttft-container.csv` |
+
+The CSV has the same columns as the others; `n_vms` and `vm` count containers.
+After a pin change in `load_llamacpp.sh`, the build check fails: rebuild with
+`./02-container-env/build_image.sh --force`. The containers keep running
+afterwards; stop them with `./02-container-env/terminate_all_containers.sh`. The
+vgpu-proxy sweep stops them too, because both use the GPU through `amdgpu`.
 
 ## Planned usage
 
