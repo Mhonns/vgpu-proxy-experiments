@@ -1,0 +1,89 @@
+{
+  "collected_at": "2026-12-11T19:05:37+00:00",
+  "baseline": {
+    "vcpus": 2,
+    "memory": "4G",
+    "disk": "60G",
+    "gpu": "passthrough 0000:04:00.0 (vfio-pci)",
+    "tap": "vgpu-tap1",
+    "image": "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img",
+    "firmware": "https://github.com/cloud-hypervisor/edk2/releases/download/ch-97eeb7b09/CLOUDHV.fd",
+    "apt_mirror": "http://mirror.cmkl.ac.th/ubuntu/"
+  },
+  "vgpu_proxy": {
+    "vcpus": 2,
+    "memory": "4G",
+    "disk": "60G",
+    "gpu": "shared 0000:04:00.0 (amdgpu on the host)",
+    "vram_quota_gib": 4,
+    "vram_wait_secs": 60,
+    "ring_depth": 8192,
+    "resp_depth": 8192
+  },
+  "container": {
+    "cpus": 2,
+    "memory": "4G",
+    "image": "localhost/vgpu-exp-llamacpp:b12015",
+    "gpu": "shared 0000:04:00.0 (amdgpu on the host): /dev/kfd + /dev/dri/renderD128",
+    "vram_quota": "none",
+    "network": "host, ports from 8000"
+  },
+  "running": {
+    "vgpu-exp-ctr-1": {
+      "os": "Ubuntu 26.04.1 LTS",
+      "kernel": "7.0.0-44-generic",
+      "vcpus": 2,
+      "memory_gib": 247.2,
+      "disk_gib": 915
+    },
+    "vgpu-exp-ctr-2": {
+      "os": "Ubuntu 26.04.1 LTS",
+      "kernel": "7.0.0-44-generic",
+      "vcpus": 2,
+      "memory_gib": 247.2,
+      "disk_gib": 915
+    },
+    "vgpu-exp-ctr-3": {
+      "os": "Ubuntu 26.04.1 LTS",
+      "kernel": "7.0.0-44-generic",
+      "vcpus": 2,
+      "memory_gib": 247.2,
+      "disk_gib": 915
+    },
+    "vgpu-exp-ctr-4": {
+      "os": "Ubuntu 26.04.1 LTS",
+      "kernel": "7.0.0-44-generic",
+      "vcpus": 2,
+      "memory_gib": 247.2,
+      "disk_gib": 915
+    },
+    "vgpu-exp-ctr-5": {
+      "os": "Ubuntu 26.04.1 LTS",
+      "kernel": "7.0.0-44-generic",
+      "vcpus": 2,
+      "memory_gib": 247.2,
+      "disk_gib": 915
+    },
+    "vgpu-exp-ctr-6": {
+      "os": "Ubuntu 26.04.1 LTS",
+      "kernel": "7.0.0-44-generic",
+      "vcpus": 2,
+      "memory_gib": 247.2,
+      "disk_gib": 915
+    },
+    "vgpu-exp-ctr-7": {
+      "os": "Ubuntu 26.04.1 LTS",
+      "kernel": "7.0.0-44-generic",
+      "vcpus": 2,
+      "memory_gib": 247.2,
+      "disk_gib": 915
+    },
+    "vgpu-exp-ctr-8": {
+      "os": "Ubuntu 26.04.1 LTS",
+      "kernel": "7.0.0-44-generic",
+      "vcpus": 2,
+      "memory_gib": 247.2,
+      "disk_gib": 915
+    }
+  }
+}

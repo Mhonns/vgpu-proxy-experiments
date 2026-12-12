@@ -72,6 +72,7 @@ start() {
     [[ -z $GPU ]] || prepare_gpu
     [[ -f $VM_DIR/disk.raw ]] || create
     rm -f "$SOCK"
+    pin_to_workload_cpus                                       # the VM and its proxy: WORKLOAD_CPUS (config.sh)
     nohup python3 -I "$PROXY" "$HOST_IP" 3128 "${HOST_IP%.*}." > "$VM_DIR/proxy.log" 2>&1 &
     nohup "$CH" --api-socket path="$SOCK" --firmware "$VM_DIR/firmware.fd" \
         --cpus boot="$VM_CPUS" --memory size="$VM_MEMORY" \
@@ -80,7 +81,7 @@ start() {
         --serial file="$VM_DIR/serial.log" --console off > "$VM_DIR/ch.log" 2>&1 &
     sleep 2
     running || { cat "$VM_DIR/ch.log" >&2; stop; die "the VM did not start"; }
-    echo "started at $GUEST_IP ($VM_CPUS vCPUs, $VM_MEMORY RAM, GPU: ${GPU:-none}). First boot installs the GPU firmware and reboots (a few minutes), then ./ssh_vm.sh"
+    echo "started at $GUEST_IP (host CPUs ${WORKLOAD_CPUS:-all}, $VM_CPUS vCPUs, $VM_MEMORY RAM, GPU: ${GPU:-none}). First boot installs the GPU firmware and reboots (a few minutes), then ./ssh_vm.sh"
 }
 
 stop() {

@@ -7,9 +7,19 @@
 #   ./run.sh --platform amd-r9700 --m ttft vgpu-proxy --n "1 2 4 8"
 #   ./run.sh --platform amd-r9700 --m ttft container --n "1 2 4 8"
 #   ./run.sh --platform amd-r9700 vgpu-proxy --n "1 2 4 8" --dry-run
+#   ./run.sh --platform amd-r9700 --measure-from host baseline --n "1 2 4 8"
 #
-# --m NAME: the measurement, run in the VMs. It is the tool
-# 00-shared-resouces/utility/measurement/measure_<NAME>.py (default: ttft).
+# --m NAME: the measurement. It is the tool
+# 00-shared-resouces/measurement/measure_<NAME>.py (default: ttft).
+#
+# --measure-from vm|host: where the measurement runs (default: vm).
+#   vm:   inside each VM or container, against its own servers.
+#   host: on the host, one host_measure_<NAME>.py for all N servers at once,
+#         started together after the warm-up. It runs on CLIENT_CPUS (config.sh);
+#         VMs, daemons and containers run on WORKLOAD_CPUS. Rows go to
+#         <NAME>-<environment>-from-host.csv, so they are never mixed with vm rows.
+#         Servers: baseline <VM IP>:8000..; vgpu-proxy <VM i IP>:8000;
+#         container 127.0.0.1:8000.. (host network).
 #
 # init writes host-spec.json, vm-spec.json and driver-ver.json to
 # results/<platform>/<d-m-yyyy>/, or to --dir DIR. It does not replace files
@@ -45,12 +55,13 @@ ROOT="$PWD"
 die() { echo "error: $*" >&2; exit 1; }
 usage() { sed -n '2,/^set -e/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit "${1:-0}"; }
 
-platform="" env="" n="" dry=0 dir="" force=0 measure=ttft
+platform="" env="" n="" dry=0 dir="" force=0 measure=ttft measure_from=vm
 while (( $# )); do
     case "$1" in
         --platform) platform="${2:-}"; shift 2 || die "--platform needs a name" ;;
         --n) n="${2:-}"; shift 2 || die "--n needs a list" ;;
         --m|--measure) measure="${2:-}"; shift 2 || die "--m needs a name, such as ttft" ;;
+        --measure-from) measure_from="${2:-}"; shift 2 || die "--measure-from needs vm or host" ;;
         --dir) dir="${2:-}"; shift 2 || die "--dir needs a folder" ;;
         --force) force=1; shift ;;
         --dry-run) dry=1; shift ;;
@@ -63,10 +74,19 @@ done
 
 source ./config.sh
 [[ -f platforms/$platform.sh ]] || die "no platforms/$platform.sh"
-TOOL="00-shared-resouces/utility/measurement/measure_$measure.py"
+TOOL="00-shared-resouces/measurement/measure_$measure.py"
 # measure_<NAME>_ports.py is the same measurement on several ports (baseline, N > 1).
-[[ $measure =~ ^[a-z0-9_]+$ && $measure != *_ports && -f $TOOL ]] || die "no measurement '$measure' (no $TOOL). Available: $(ls 00-shared-resouces/utility/measurement/ | sed -n 's/^measure_\(.*\)\.py$/\1/p' | grep -v '_ports$' | xargs)"
+[[ $measure =~ ^[a-z0-9_]+$ && $measure != *_ports && -f $TOOL ]] || die "no measurement '$measure' (no $TOOL). Available: $(ls 00-shared-resouces/measurement/ | sed -n 's/^measure_\(.*\)\.py$/\1/p' | grep -v '_ports$' | xargs)"
 PORTS_TOOL="${TOOL%.py}_ports.py"
+# The same measurement from the host, for all servers at once (--measure-from host).
+HOST_TOOL="${TOOL%/*}/host_${TOOL##*/}"
+case $measure_from in
+    vm) SUFFIX="" ;;
+    host) SUFFIX="-from-host"
+          [[ -f $HOST_TOOL ]] || die "--measure-from host needs $HOST_TOOL"
+          command -v taskset >/dev/null || die "--measure-from host needs taskset (util-linux)" ;;
+    *) die "--measure-from must be vm or host (got '$measure_from')" ;;
+esac
 source "platforms/$platform.sh"
 [[ $VM_CPUS =~ ^[1-9][0-9]*$ ]] || die "VM_CPUS must be a number of vCPUs (got '$VM_CPUS')"
 [[ $VM_MEMORY =~ ^[1-9][0-9]*[MG]$ ]] || die "VM_MEMORY needs a unit, such as 32G or 4096M (got '$VM_MEMORY'; a bare number is bytes)"
@@ -88,7 +108,7 @@ today() { TZ="$RESULTS_TZ" date +%-d-%-m-%Y; }
 # load_llamacpp.sh version fails if they are not the pins, so baseline and
 # vgpu-proxy always measure the same build and the same model file.
 # $1 env, $2 N, $3 VM, $4 its version line
-record_build() { echo "$(date -u +%FT%TZ) $1 n_vms=$2 vm=$3 $4" >> "$out_dir/llama-build.txt"; }
+record_build() { echo "$(date -u +%FT%TZ) $1 n_vms=$2 vm=$3 measured_from=$measure_from $4" >> "$out_dir/llama-build.txt"; }
 measure_args() {
     case $measure in
         ttft) echo --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" --seed "$SEED" ;;
@@ -301,11 +321,11 @@ collect_driver() {
         kv container/image_id "$(first "$podman" image inspect -f '{{.Id}}' "$image")"
     fi
     # The versions the setup scripts install, as written in them now.
-    kv pinned/llama_cpp_commit "$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh LLAMA_COMMIT)"
-    kv pinned/llama_model "$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_REPO)/$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_FILE)@$(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_REV)"
-    kv pinned/vllm "$(script_default 00-shared-resouces/utility/vllm/load_vllm.sh VLLM_VERSION)"
-    kv pinned/torch "$(script_default 00-shared-resouces/utility/vllm/load_vllm.sh TORCH_VERSION)"
-    kv pinned/vllm_rocm "$(script_default 00-shared-resouces/utility/vllm/load_vllm.sh ROCM_TAG)"
+    kv pinned/llama_cpp_commit "$(script_default 00-shared-resouces/llama/load_llamacpp.sh LLAMA_COMMIT)"
+    kv pinned/llama_model "$(script_default 00-shared-resouces/llama/load_llamacpp.sh MODEL_REPO)/$(script_default 00-shared-resouces/llama/load_llamacpp.sh MODEL_FILE)@$(script_default 00-shared-resouces/llama/load_llamacpp.sh MODEL_REV)"
+    kv pinned/vllm "$(script_default 00-shared-resouces/vllm/load_vllm.sh VLLM_VERSION)"
+    kv pinned/torch "$(script_default 00-shared-resouces/vllm/load_vllm.sh TORCH_VERSION)"
+    kv pinned/vllm_rocm "$(script_default 00-shared-resouces/vllm/load_vllm.sh ROCM_TAG)"
     # The driver inside each running VM (the baseline VM has its own amdgpu).
     collect_guests guests driver
 }
@@ -338,8 +358,13 @@ for i in $n; do [[ $i =~ ^[1-9][0-9]*$ ]] || die "--n must be a list of numbers 
 
 echo "platform:    $platform ($GPU_NAME, $GPU_VRAM_GIB GiB, $GPU_PCI)"
 echo "environment: $env"
-echo "measurement: $measure ($TOOL) -> ${dir:-results/$platform/$(today)}/$measure-$env.csv"
-echo "llama.cpp:   $(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh LLAMA_COMMIT | cut -c1-12), model $(script_default 00-shared-resouces/utility/llama/load_llamacpp.sh MODEL_FILE) (same in every VM; checked before measuring)"
+if [[ $measure_from == host ]]; then
+    echo "measurement: $measure ($HOST_TOOL, on the host) -> ${dir:-results/$platform/$(today)}/$measure-$env$SUFFIX.csv"
+    echo "host CPUs:   client on ${CLIENT_CPUS:-any}, VMs, daemons and containers on ${WORKLOAD_CPUS:-any}"
+else
+    echo "measurement: $measure ($TOOL, in each VM) -> ${dir:-results/$platform/$(today)}/$measure-$env.csv"
+fi
+echo "llama.cpp:   $(script_default 00-shared-resouces/llama/load_llamacpp.sh LLAMA_COMMIT | cut -c1-12), model $(script_default 00-shared-resouces/llama/load_llamacpp.sh MODEL_FILE) (same in every VM; checked before measuring)"
 echo "repetitions: $REPS"
 for i in $n; do
     if [[ $env == vgpu-proxy ]]; then
@@ -350,6 +375,13 @@ for i in $n; do
     else
         echo "  N=$i: 1 VM, $i llama.cpp servers"
     fi
+    if [[ $measure_from == host ]]; then
+        case $env in
+            baseline) echo "        servers: $(PLATFORM="$platform" bash -c 'source 01-baseline/vm.conf && echo "$GUEST_IP"'):8000-$(( 8000 + i - 1 ))" ;;
+            vgpu-proxy) echo "        servers: <IP of VM 1..$i>:8000" ;;
+            container) echo "        servers: 127.0.0.1:8000-$(( 8000 + i - 1 ))" ;;
+        esac
+    fi
 done
 (( dry )) && exit 0
 
@@ -357,7 +389,7 @@ done
 # baseline: a fresh passthrough VM, the driver, llama.cpp, then TTFT.
 # ---------------------------------------------------------------------------
 B="$ROOT/01-baseline"
-U="$ROOT/00-shared-resouces/utility"
+U="$ROOT/00-shared-resouces"
 vm_var() { PLATFORM="$platform" bash -c "source '$B/vm.conf' && echo \"\$$1\""; }
 step() { echo; echo "== $*"; }
 
@@ -429,12 +461,12 @@ start_servers() {
 
 run_baseline() {
     for i in $n; do
-        (( i == 1 )) || [[ -f $ROOT/$PORTS_TOOL ]] || die "baseline --n $i needs ${PORTS_TOOL##*/} (the $measure measurement on several ports)"
+        [[ $measure_from == host ]] || (( i == 1 )) || [[ -f $ROOT/$PORTS_TOOL ]] || die "baseline --n $i needs ${PORTS_TOOL##*/} (the $measure measurement on several ports)"
     done
     VM_DIR="$(vm_var VM_DIR)" GUEST_IP="$(vm_var GUEST_IP)"
     [[ -n $(vm_var HOST_IP) ]] || die "tap $(vm_var TAP) does not exist or has no address; see 01-baseline in README.md"
     local out_dir="${dir:-results/$platform/$(today)}"
-    local out="$out_dir/$measure-baseline.csv" tmp id build
+    local out="$out_dir/$measure-baseline$SUFFIX.csv" tmp id build t targets
     mkdir -p "$out_dir"
     sudo -v || die "needs sudo (to clean the old VM and move the GPU to vfio-pci)"
 
@@ -480,6 +512,13 @@ run_baseline() {
         start_servers "$N"
         record_build baseline "$N" "1-$N" "$build"
 
+        if [[ $measure_from == host ]]; then
+            step "N=$N 6/6 measure from the host: $measure, on all $N server(s) at the same time"
+            targets=()
+            for (( t = 8000; t < 8000 + N; t++ )); do targets+=("$GUEST_IP:$t"); done
+            host_measure "$N" "$out" servers "${targets[@]}"
+            continue
+        fi
         step "N=$N 6/6 measure: $measure, on all $N server(s) at the same time"
         tmp="$(mktemp)"
         # CSV on stdout, the summary on stderr (shown here). A failed server's rows
@@ -540,7 +579,7 @@ fi
 run_vgpu() {
     [[ -x $VM_SH ]] || die "missing $VM_SH (clone vgpu-proxy, see 03-vgpu-proxy/README.md)"
     local out_dir="${dir:-results/$platform/$(today)}"
-    local out="$out_dir/$measure-vgpu-proxy.csv" mirror prep tmpd N i ip ips fail p pids rows build
+    local out="$out_dir/$measure-vgpu-proxy$SUFFIX.csv" mirror prep tmpd N i ip ips fail p pids rows build
     local tool="${TOOL##*/}"
     mkdir -p "$out_dir"
     mirror="$(vm_var APT_MIRROR)"
@@ -576,6 +615,11 @@ run_vgpu() {
             record_build vgpu-proxy "$N" "$i" "$build"
         done
 
+        if [[ $measure_from == host ]]; then
+            step "N=$N 4/4 measure from the host: $measure, on all $N VMs at the same time"
+            host_measure "$N" "$out" VMs $(for ip in $ips; do echo "$ip:8000"; done)
+            continue
+        fi
         step "N=$N 4/4 measure: $measure, in all $N VMs at the same time"
         tmpd="$(mktemp -d)"            # each VM's CSV (stdout), summary (stderr) and exit code
         i=0 pids=()
@@ -626,7 +670,7 @@ run_container() {
     podman="$(ctr_var PODMAN)"
     command -v "$podman" >/dev/null || die "podman is not installed; see 02-container-env/README.md"
     out_dir="${dir:-results/$platform/$(today)}"
-    out="$out_dir/$measure-container.csv"
+    out="$out_dir/$measure-container$SUFFIX.csv"
     mkdir -p "$out_dir"
 
     step "0 give the GPU to the host ($HOST_DRIVER), and stop the vgpu-proxy VMs that share it"
@@ -651,6 +695,12 @@ run_container() {
             record_build container "$N" "$i" "$build"
         done
 
+        if [[ $measure_from == host ]]; then
+            step "N=$N 3/3 measure from the host: $measure, on all $N containers at the same time"
+            host_measure "$N" "$out" containers $(for (( i = 1; i <= N; i++ )); do
+                echo "127.0.0.1:$(PLATFORM="$platform" bash -c "source '$C/container.conf' && port_of $i")"; done)
+            continue
+        fi
         step "N=$N 3/3 measure: $measure, in all $N containers at the same time"
         tmpd="$(mktemp -d)"            # each container's CSV (stdout), summary (stderr) and exit code
         pids=()
@@ -682,6 +732,51 @@ run_container() {
         (( ! fail )) || die "$tool failed in at least one container (see above); the others' rows are saved"
     done
     echo "The containers and llama-servers are still running. Stop with: ./02-container-env/terminate_all_containers.sh"
+}
+
+# ---------------------------------------------------------------------------
+# --measure-from host: one host_measure_<NAME>.py on CLIENT_CPUS, for all servers.
+# ---------------------------------------------------------------------------
+cpus_of() {  # "0-2,5" -> one CPU number per line
+    local part
+    for part in ${1//,/ }; do seq "${part%-*}" "${part#*-}"; done
+}
+
+# Warn about any of the experiment's processes that may run on the client's CPUs.
+check_pinning() {
+    [[ -n $CLIENT_CPUS && -n $WORKLOAD_CPUS ]] || { echo "note: CPU pinning is off (CLIENT_CPUS or WORKLOAD_CPUS is empty)"; return 0; }
+    local pid allowed bad=0
+    for pid in $(pgrep -f -- "--api-socket path=$ROOT/|--api-socket path=$V/|vgpu-host-daemon|^/home/ubuntu/llama.cpp/build/bin/llama-server"); do
+        allowed="$(awk '/^Cpus_allowed_list:/ {print $2}' "/proc/$pid/status" 2>/dev/null)" || continue
+        [[ -n $allowed ]] || continue
+        if [[ -n $(comm -12 <(cpus_of "$allowed" | sort) <(cpus_of "$CLIENT_CPUS" | sort)) ]]; then
+            echo "warning: $(ps -o comm= -p "$pid") (pid $pid) may run on the client's CPUs: it has $allowed" >&2
+            bad=1
+        fi
+    done
+    (( ! bad )) || echo "warning: started before pinning? Stop it and run again; results may be disturbed" >&2
+}
+
+host_measure() {  # $1 N, $2 result file, $3 what they are (VMs, servers, containers), then HOST:PORT...
+    local N=$1 out=$2 what=$3 t tmpd rc=0 rows=0
+    shift 3
+    for t in "$@"; do        # the host must reach each server (guest firewall, wrong IP, proxy)
+        curl -sf --noproxy '*' -m 5 "http://$t/health" >/dev/null \
+            || die "no answer from http://$t/health on the host; is the server up and listening on 0.0.0.0?"
+    done
+    check_pinning
+    tmpd="$(mktemp -d)"
+    ${CLIENT_CPUS:+taskset -c "$CLIENT_CPUS"} python3 "$ROOT/$HOST_TOOL" --targets "$(IFS=,; echo "$*")" \
+        $(measure_args) --csv - > "$tmpd/out.csv" 2> "$tmpd/host.txt" || rc=$?
+    cat "$tmpd/host.txt"
+    if [[ $(wc -l < "$tmpd/out.csv") -ge 2 ]]; then
+        append_csv_server "$tmpd/out.csv" "$out" "$N"
+        rows=$(( $(wc -l < "$tmpd/out.csv") - 1 ))
+    fi
+    [[ $measure != ttft ]] || summary "$tmpd" "$N" "$what"
+    rm -rf "$tmpd"
+    echo "added $rows rows to $out"
+    (( rc == 0 )) || die "$measure failed on at least one server (see above); the others' rows are saved"
 }
 
 # Over all VMs (or containers): the mean of the means, and the worst p95, p99 and max.

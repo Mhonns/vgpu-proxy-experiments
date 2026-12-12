@@ -25,6 +25,17 @@ VM_MEMORY="${VM_MEMORY:-4G}"                 # proposed
 VRAM_QUOTA_GIB="${VRAM_QUOTA_GIB:-4}"        # vgpu-proxy only
 VRAM_WAIT_SECS="${VRAM_WAIT_SECS:-60}"       # vgpu-proxy only; then "does not fit"
 
+# Host CPUs. The measuring client (run.sh --measure-from host) gets its own
+# physical core; every VM, vgpu-proxy daemon and container runs on the others.
+# CPU 15 and 31 are the two threads of one core on the EPYC 9124
+# (/sys/devices/system/cpu/cpu15/topology/thread_siblings_list).
+# WORKLOAD_CPUS= turns the pinning off.
+CLIENT_CPUS="${CLIENT_CPUS-15,31}"
+WORKLOAD_CPUS="${WORKLOAD_CPUS-0-14,16-30}"
+# Limit this shell, and so everything it starts, to WORKLOAD_CPUS. Done with
+# taskset, not podman --cpuset-cpus: rootless podman has no cpuset cgroup here.
+pin_to_workload_cpus() { [[ -z $WORKLOAD_CPUS ]] || taskset -cp "$WORKLOAD_CPUS" $$ >/dev/null; }
+
 # vgpu-proxy SPSC rings (README.md, "SPSC ring architecture")
 VGPU_PROXY_COMMIT="${VGPU_PROXY_COMMIT:-2251ec7}"
 RING_DEPTH="${RING_DEPTH:-8192}"             # command slots per channel, 128 B each

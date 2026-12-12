@@ -62,17 +62,20 @@ exports="" args=""
 for e in "${envs[@]}"; do exports+="export ${e%%=*}=$(printf %q "${e#*=}"); "; done
 (( $# )) && args="$(printf ' %q' "$@")"
 q_name="$(printf %q "$name")"
-pid_alive="cd && [ -f $q_name.pid ] && kill -0 \"\$(cat $q_name.pid)\" 2>/dev/null"
+# The pid file survives a reboot, and the new boot can give its pid to another process.
+# So it counts only together with the boot ID that --detach saved next to it.
+boot_id=/proc/sys/kernel/random/boot_id
+pid_alive="cd && [ -f $q_name.pid ] && cmp -s $q_name.boot $boot_id && kill -0 \"\$(cat $q_name.pid)\" 2>/dev/null"
 copy="cd && cat > $q_name.tmp && chmod +x $q_name.tmp && mv $q_name.tmp $q_name"
 case $mode in
     wait)   remote="$copy && { $exports exec bash ./$q_name$args; } < /dev/null" ;;
     detach) remote="if $pid_alive; then echo \"already running (pid \$(cat $q_name.pid)); use --stop first\"; exit 1; fi
-                    $copy && { $exports setsid bash ./$q_name$args > $q_name.log 2>&1 < /dev/null & echo \$! > $q_name.pid; }
+                    $copy && { $exports setsid bash ./$q_name$args > $q_name.log 2>&1 < /dev/null & echo \$! > $q_name.pid; cat $boot_id > $q_name.boot; }
                     echo \"started, pid \$(cat $q_name.pid), log ~/$q_name.log\"" ;;
     stop)   remote="if $pid_alive; then pid=\$(cat $q_name.pid); kill -- -\$pid 2>/dev/null || kill \$pid
                         for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 \$pid 2>/dev/null || break; sleep 1; done
                         kill -0 \$pid 2>/dev/null && kill -9 -- -\$pid 2>/dev/null; echo stopped
-                    else echo 'not running'; fi; cd && rm -f $q_name.pid" ;;
+                    else echo 'not running'; fi; cd && rm -f $q_name.pid $q_name.boot" ;;
 esac
 
 on_host() {

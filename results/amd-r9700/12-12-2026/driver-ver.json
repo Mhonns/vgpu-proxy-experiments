@@ -1,0 +1,105 @@
+{
+  "collected_at": "2026-12-11T19:05:38+00:00",
+  "host": {
+    "kernel": "7.0.0-44-generic",
+    "gpu_driver_now": "amdgpu",
+    "amdgpu_srcversion": "33F1433450E7B3F0972D7EC",
+    "vfio_pci_srcversion": "0428FFF3E9DFA70B8D58AD5",
+    "vbios": "113-R9700AT-F40",
+    "linux_firmware_amd_graphics": "20260319.git217ca6e4-0ubuntu3.1",
+    "rocm_smi": "7.1.1-0ubuntu1",
+    "hip_runtime": "7.1.0-0ubuntu2",
+    "cloud_hypervisor": "v55.0"
+  },
+  "vgpu_proxy": {
+    "commit": "2251ec719072f285b6980c69d7d87d5cdd724361",
+    "expected_commit": "2251ec7"
+  },
+  "container": {
+    "podman": "5.7.0",
+    "oci_runtime": "crun crun version 1.21",
+    "image": "localhost/vgpu-exp-llamacpp:b12015",
+    "image_id": "1b1a518e77b9fd6bc196b6363db6c0d790c37e21c5ef2abe6a8d679f05eb7d66"
+  },
+  "pinned": {
+    "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d",
+    "llama_model": "unsloth/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf@6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    "vllm": "0.34.0",
+    "torch": "2.13.0",
+    "vllm_rocm": "rocm100"
+  },
+  "guests": {
+    "vgpu-exp-ctr-1": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-exp-ctr-2": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-exp-ctr-3": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-exp-ctr-4": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-exp-ctr-5": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-exp-ctr-6": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-exp-ctr-7": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    },
+    "vgpu-exp-ctr-8": {
+      "kernel": "7.0.0-44-generic",
+      "driver": {
+        "hip_runtime": "7.1.0-0ubuntu2"
+      },
+      "software": {
+        "llama_cpp_commit": "a34de8618b25dfc32ee43749db47d767a9f0a25d"
+      }
+    }
+  }
+}
