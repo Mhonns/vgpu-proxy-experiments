@@ -1,8 +1,8 @@
 # 02-container-env: containers sharing the GPU
 
-> **Status: scaffold.** The scripts are written but have not been run yet:
-> podman is not installed on the test machine. `env.sh` and `isolation/` are
-> placeholders. The whole sweep runs with
+> **Status: working.** The image is built, one GPU is checked (see
+> [Checked](#checked)), and the TTFT sweep has run for N = 1-8 on 11-12-2026.
+> `env.sh` and `isolation/` are placeholders. The whole sweep runs with
 > `./run.sh --platform amd-r9700 --m ttft container --n "1 2 4"`
 > ([Running the container sweep](../README.md#running-the-container-sweep)).
 
@@ -84,10 +84,32 @@ its own `--port`, the same way `run.sh` does it for vgpu-proxy VMs.
   ROCm container instructions. llama.cpp does not need them. vLLM may need
   `--ipc=host`.
 
+## Checked
+
+On 11-12-2026, podman 5.7.0 with crun 1.21, image
+`localhost/vgpu-exp-llamacpp:b12015` (id `1b1a518e77b9`):
+
+| Check | Result |
+|---|---|
+| Pins in the image (`load_llamacpp.sh version`) | llama.cpp `a34de86` (b12015), `Qwen3.5-0.8B-Q8_0.gguf`, sha256 matches |
+| GPUs a container sees, with `/dev/kfd` + `renderD128` | 1: `ROCm0: AMD Radeon AI PRO R9700 (32624 MiB)` |
+| GPUs a container sees, with `/dev/kfd` only | 0, so the render node decides which card a container gets |
+| Container 1 serving (10 requests, 512 in, 128 out) | TTFT mean 39.7 ms, p95 40.8 ms: GPU speed, not CPU |
+| `rocm-smi --showpids` with 8 containers up | 8 `llama-server` processes on the GPU, about 1.3 GiB VRAM each |
+
+To check again:
+
+```bash
+IMG=localhost/vgpu-exp-llamacpp:b12015
+podman run --rm $IMG bash load_llamacpp.sh version
+podman run --rm --device /dev/kfd --device /dev/dri/renderD128 --group-add keep-groups \
+    $IMG /home/ubuntu/llama.cpp/build/bin/llama-server --list-devices
+```
+
 ## Still to do
 
-- [ ] Install podman and build the image
-- [ ] Check that one container sees exactly one GPU and serves on it
+- [x] Install podman and build the image
+- [x] Check that one container sees exactly one GPU and serves on it
 - [x] `run.sh --platform amd-r9700 container --n ...`, writing to `ttft-container.csv`
 - [x] `init`: records the container size and image (`vm-spec.json`), the podman
       and OCI runtime versions and image id (`driver-ver.json`), and ROCm and

@@ -34,6 +34,7 @@ check_host() {
 start() {
     local n="$1" i name port end devs
     check_host
+    pin_to_workload_cpus          # the containers started below: WORKLOAD_CPUS (config.sh)
     for (( i = 1; i <= n; i++ )); do
         name="$(name_of "$i")" port="$(port_of "$i")"
         if running "$i"; then echo "container $i: already running, left as it is"; continue; fi
@@ -67,7 +68,7 @@ start() {
         [[ $devs == 1 ]] || die "container $i sees ${devs:-0} GPUs, not 1"
     done
     status
-    echo "$n container(s) up on GPU $GPU_PCI ($RENDER): $VM_CPUS CPUs and $VM_MEMORY RAM each, no VRAM limit"
+    echo "$n container(s) up on GPU $GPU_PCI ($RENDER), host CPUs ${WORKLOAD_CPUS:-all}: $VM_CPUS CPUs and $VM_MEMORY RAM each, no VRAM limit"
 }
 
 stop() {

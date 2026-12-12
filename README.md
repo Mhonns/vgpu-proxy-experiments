@@ -12,9 +12,11 @@ time compared with a VM that has the GPU to itself.
 > **Status: draft.** The design below is proposed and there are no results yet.
 > `run.sh` can record the machine's specs (`init`), run the baseline with one
 > server (`baseline --n 1`), run the vgpu-proxy sweep (`vgpu-proxy --n ...`),
-> run N containers on the same GPU (`container --n ...`, not run yet), and
-> print the plan (`--dry-run`). All runs measure TTFT with llama.cpp from inside
-> the VMs or containers; the vLLM load generator is not written yet.
+> run N containers on the same GPU (`container --n ...`), and
+> print the plan (`--dry-run`). All runs measure TTFT with llama.cpp, from inside
+> the VMs or containers, or from the host with `--measure-from host`
+> ([Measuring from the host](#measuring-from-the-host)); the vLLM load generator
+> is not written yet.
 >
 > **vgpu-proxy is not public yet.** See [03-vgpu-proxy](03-vgpu-proxy/README.md).
 
@@ -193,20 +195,19 @@ vgpu-proxy-experiments/
 ├── platforms/
 │   ├── amd-r9700.sh               GPU details: PCI address, driver, VRAM
 │   └── nvidia-xxxx.sh *           to fill in when the card is known
-├── 00-shared-resouces/
-│   ├── model/ +                   download and checksum script (weights are not committed)
+├── 00-shared-resouces/            scripts to copy to a machine and run there, and the plots
 │   ├── requirements-rocm.lock *   AMD packages
 │   ├── requirements-cuda.lock *   NVIDIA packages, same vLLM version
-│   ├── load.sh *                  load generator
-│   ├── monitor.sh *               GPU, VRAM, CPU and RAM during a run
-│   ├── analyze.py *               tables and plots
-│   └── utility/                   scripts to copy to a machine and run there
-│       ├── drivers/install_amd_driver.sh   AMD driver: firmware, rocm-smi, GPU access
-│       ├── vllm/load_vllm.sh               install vLLM and serve the model
-│       ├── llama/load_llamacpp.sh          build llama.cpp and serve the model (GGUF)
-│       ├── remote/run_on_hosts.sh          run a script on many machines at once over ssh
-│       ├── measurement/measure_ttft.py     time to first token, run in the VM
-│       └── visualization/latency.py        mean TTFT by N: vgpu-proxy, baseline processes, containers
+│   ├── drivers/install_amd_driver.sh       AMD driver: firmware, rocm-smi, GPU access
+│   ├── vllm/load_vllm.sh                   install vLLM and serve the model
+│   ├── llama/load_llamacpp.sh              build llama.cpp and serve the model (GGUF)
+│   ├── models/ +                           download and checksum script (weights are not committed)
+│   ├── remote/run_on_hosts.sh              run a script on many machines at once over ssh
+│   ├── measurement/measure_ttft.py         time to first token, run in the VM
+│   ├── measurement/measure_ttft_ports.py   the same on N ports at once (baseline, N > 1)
+│   ├── measurement/host_measure_ttft.py    time to first token of N servers at once, from the host
+│   ├── visualization/latency.py            mean TTFT by N: vgpu-proxy, baseline processes, containers
+│   └── visualization/fairness.py           how evenly N servers share the GPU, and the worst pairs
 ├── 01-baseline/
 │   ├── vm.conf                    VM settings: GPU, tap, disk size
 │   ├── power_vm.sh                start (creates it the first time) or stop the VM
@@ -215,7 +216,7 @@ vgpu-proxy-experiments/
 │   ├── clean_vm.sh                delete the VM and all its files
 │   ├── env.sh *                   vLLM servers in the passthrough VM
 │   └── vms/                       the VM's files (ignored by git)
-├── 02-container-env/              rootless podman containers sharing the GPU on amdgpu (scaffold, not run yet)
+├── 02-container-env/              rootless podman containers sharing the GPU on amdgpu
 │   ├── README.md                  what it is and how to run it
 │   ├── container.conf             settings: podman, image, ports, the card's render node
 │   ├── Containerfile              Ubuntu 26.04 + ROCm userspace + llama.cpp and the model (load_llamacpp.sh)
@@ -236,7 +237,8 @@ vgpu-proxy-experiments/
 ├── 05-virtio/                     later, NVIDIA
 └── results/
     ├── amd-r9700/                 <d-m-yyyy>/: host-spec.json, vm-spec.json, driver-ver.json (init),
-    │                                           <measurement>-baseline.csv, <measurement>-vgpu-proxy.csv
+    │                                           <measurement>-<environment>.csv,
+    │                                           <measurement>-<environment>-from-host.csv
     │                              <date>-<name>/<environment>/n<N>/rep<R>/ (planned)
     └── nvidia-xxxx/
 ```
@@ -290,17 +292,17 @@ Notes:
 ## Choosing the measurement
 
 `--m NAME` picks what to measure. It runs the tool
-`00-shared-resouces/utility/measurement/measure_<NAME>.py` inside the VMs, and
+`00-shared-resouces/measurement/measure_<NAME>.py` inside the VMs, and
 saves its rows to `results/amd-r9700/<d-m-yyyy>/<NAME>-baseline.csv` or
 `<NAME>-vgpu-proxy.csv`. Without `--m`, it is `ttft`.
 
 | Name | Tool | Measures |
 |---|---|---|
-| `ttft` | [measure_ttft.py](00-shared-resouces/utility/measurement/measure_ttft.py) | Time to first token, one request at a time |
+| `ttft` | [measure_ttft.py](00-shared-resouces/measurement/measure_ttft.py) | Time to first token, one request at a time |
 
 The baseline with N > 1 also needs `measure_<NAME>_ports.py`, which runs the same
 measurement on N servers (ports) at once. For `ttft` that is
-[measure_ttft_ports.py](00-shared-resouces/utility/measurement/measure_ttft_ports.py).
+[measure_ttft_ports.py](00-shared-resouces/measurement/measure_ttft_ports.py).
 It runs `measure_ttft.py` once per port and adds a `server` column. It is not a
 measurement of its own, so `--m ttft_ports` is refused.
 
@@ -308,6 +310,87 @@ To add a measurement, put `measure_<NAME>.py` in that folder. It runs in the VM
 with `python3`, and must accept `--csv -`: CSV with a header line on stdout, and
 a summary for people on stderr. Its settings from `config.sh` go in
 `measure_args()` in `run.sh`.
+
+## Measuring from the host
+
+`--measure-from host` runs the measurement on the host instead of inside each VM
+or container. Without it, or with `--measure-from vm`, nothing changes.
+
+```bash
+./run.sh --platform amd-r9700 --measure-from host baseline --n "1 2 4 8"
+./run.sh --platform amd-r9700 --measure-from host vgpu-proxy --n "1 2 4 8"
+./run.sh --platform amd-r9700 --measure-from host container --n "1 2 4 8"
+./run.sh --platform amd-r9700 --measure-from host container --n "1 2" --dry-run   # shows the servers
+```
+
+Every environment is set up as before (VMs, containers, llama.cpp). Only the
+measuring step changes: one
+[host_measure_ttft.py](00-shared-resouces/measurement/host_measure_ttft.py)
+on the host measures all N servers at the same time.
+
+| Environment | Servers it measures from the host |
+|---|---|
+| baseline | `<baseline VM IP>:8000` to `8000+N-1` (the VM on `vgpu-tap1`) |
+| vgpu-proxy | `<VM i IP>:8000` for VMs 1 to N (one tap each) |
+| container | `127.0.0.1:8000` to `8000+N-1` (the containers use the host network) |
+
+What it does at each N:
+
+1. Checks `/health` of every server from the host, and stops if one does not
+   answer (server down, wrong IP, guest firewall).
+2. Warns if a VM, vgpu-proxy daemon or container may run on the client's CPUs
+   (see below), for example one started before the pinning existed.
+3. Runs `host_measure_ttft.py` on `CLIENT_CPUS` with `--targets` set to all N
+   servers. Each server gets its own process, which sends one request at a time,
+   the same requests as `measure_ttft.py` (`INPUT_TOKENS`, `OUTPUT_TOKENS`,
+   `SEED`). All servers first get their warm-up requests, then wait for each
+   other, then start the measured requests together.
+4. Adds the rows to `results/amd-r9700/<d-m-yyyy>/ttft-<environment>-from-host.csv`,
+   with the same columns as the in-VM files (`vm` = the server, in the order of
+   the table above). It also prints a summary per server, the line over all
+   servers, and how long all servers were measured at the same time, for example:
+
+```text
+overlap:  all 4 servers measured at the same time for 31.2 s of 31.4 s (99%)
+```
+
+If one server fails, its rows are left out, the others are saved, and the run
+stops. `llama-build.txt` lines say `measured_from=host` or `measured_from=vm`.
+
+### Host CPUs
+
+The client gets a physical core of its own, so the VMs, daemons and containers
+do not slow down the measurement, and the client does not take their CPU time.
+Both are set in `config.sh`:
+
+| Setting | Default | Used by |
+|---|---|---|
+| `CLIENT_CPUS` | `15,31` (the two threads of one core) | `host_measure_ttft.py`, through `taskset` |
+| `WORKLOAD_CPUS` | `0-14,16-30` | `power_vm.sh start`, `spawn_vms.sh start` and `spawn_containers.sh start`: the VM, its proxy, the vgpu-proxy daemons and the containers |
+
+The start scripts limit themselves with `taskset` before starting anything, and
+everything they start inherits it. Containers are limited the same way: rootless
+podman has no `cpuset` cgroup here, so `--cpuset-cpus` would not work. Within
+`WORKLOAD_CPUS` Linux still places the threads; nothing is pinned to one CPU.
+`WORKLOAD_CPUS=` turns the pinning off. Check a process with
+`taskset -cp <pid>`, or a container with
+`podman exec <name> grep Cpus_allowed_list /proc/self/status`.
+
+The pinning applies when a VM or container starts. One that was already running
+keeps all CPUs; `run.sh` restarts them at each N anyway. Other users' VMs (such
+as glidex's) are not limited and can still use the client's CPUs.
+
+### Host or VM results
+
+- Keep them apart. They go to different files, and should be different series
+  in a plot: from the host, TTFT also includes the network path to the server.
+- That path differs by environment: VMs answer through virtio-net and a tap,
+  containers over loopback. It is part of each environment's real cost; say so
+  when reporting results. To see its size, compare N = 1 measured from the host
+  with N = 1 measured inside the same environment. (`host_measure_ttft.py` and
+  `measure_ttft.py` agree: 39.4 and 39.1 ms on the same container, both from the host.)
+- The baseline's servers still share the one VM's `VM_CPUS`, but the client no
+  longer does: from the host, no environment's client uses the VMs' CPUs.
 
 ## Running the baseline
 
@@ -456,13 +539,38 @@ After a pin change in `load_llamacpp.sh`, the build check fails: rebuild with
 afterwards; stop them with `./02-container-env/terminate_all_containers.sh`. The
 vgpu-proxy sweep stops them too, because both use the GPU through `amdgpu`.
 
+## Measuring fairness
+
+```bash
+uv run 00-shared-resouces/visualization/fairness.py results/amd-r9700/<d-m-yyyy>
+uv run 00-shared-resouces/visualization/fairness.py results/amd-r9700/<d-m-yyyy> --from-host
+```
+
+[fairness.py](00-shared-resouces/visualization/fairness.py) shows how evenly the N
+VMs, containers or processes share the GPU, from the CSV files of a day. It writes
+`fairness.png` and `fairness.md` to that folder (`fairness-from-host.*` with
+`--from-host`, which reads the `ttft-<environment>-from-host.csv` files).
+
+It uses Jain's index, `(x1 + ... + xN)^2 / (N * (x1^2 + ... + xN^2))`: 1 when every
+server gets the same, 1/N when one server gets everything.
+
+| Measure | x for each server | Worst pair |
+|---|---|---|
+| Work | Requests per second while all N servers were busy: its share of the GPU | Most work / least work |
+| TTFT | 1 / mean time to first token | Slowest / fastest |
+
+One badly treated server can hide in Jain's index, so the report also names the
+worst pair at each N (such as `VM 3 / VM 2 = 3.49x`) and lists the least fair N of
+each environment.
+
 ## Planned usage
 
 ```bash
 ./run.sh --platform amd-r9700 baseline --n "1"                  # reference result
 ./run.sh --platform amd-r9700 vgpu-proxy --n "1 2 4 6 8 10 12"  # density sweep
 ./run.sh --platform amd-r9700 baseline --n "1 2 4 8"            # sharing cost (E3)
-python3 00-shared-resouces/analyze.py results/amd-r9700/<date>-<name>
+uv run 00-shared-resouces/visualization/latency.py results/amd-r9700/<d-m-yyyy>   # mean TTFT by N
+uv run 00-shared-resouces/visualization/fairness.py results/amd-r9700/<d-m-yyyy>  # fairness by N
 ```
 
 Add `--dry-run` to check the settings and print the plan without running it.
@@ -475,9 +583,9 @@ repository: copy it to the machine and run it there as a normal user with `sudo`
 
 | Script | What it does |
 |---|---|
-| [install_amd_driver.sh](00-shared-resouces/utility/drivers/install_amd_driver.sh) | Installs the GPU firmware and `rocm-smi`, loads `amdgpu`, and gives your user access to the GPU |
-| [load_vllm.sh](00-shared-resouces/utility/vllm/load_vllm.sh) | Installs vLLM with its own ROCm (first run only), then serves the model on port 8000 |
-| [load_llamacpp.sh](00-shared-resouces/utility/llama/load_llamacpp.sh) | Or instead of vLLM: builds llama.cpp and downloads the model as a GGUF file (first run only), then serves it on port 8000 |
+| [install_amd_driver.sh](00-shared-resouces/drivers/install_amd_driver.sh) | Installs the GPU firmware and `rocm-smi`, loads `amdgpu`, and gives your user access to the GPU |
+| [load_vllm.sh](00-shared-resouces/vllm/load_vllm.sh) | Installs vLLM with its own ROCm (first run only), then serves the model on port 8000 |
+| [load_llamacpp.sh](00-shared-resouces/llama/load_llamacpp.sh) | Or instead of vLLM: builds llama.cpp and downloads the model as a GGUF file (first run only), then serves it on port 8000 |
 
 ```bash
 bash install_amd_driver.sh     # then log out and back in, or reboot if it says so
@@ -512,7 +620,7 @@ curl -s localhost:8000/v1/completions -H 'Content-Type: application/json' \
 
 ### Measuring time to first token
 
-Copy [measure_ttft.py](00-shared-resouces/utility/measurement/measure_ttft.py) to
+Copy [measure_ttft.py](00-shared-resouces/measurement/measure_ttft.py) to
 the VM and run it there while `load_vllm.sh` or `load_llamacpp.sh` is serving in
 another shell:
 
@@ -538,15 +646,15 @@ See [03-vgpu-proxy](03-vgpu-proxy/README.md#start-n-vms-on-one-gpu).
 
 ### Running a script on every VM
 
-[run_on_hosts.sh](00-shared-resouces/utility/remote/run_on_hosts.sh) copies a
+[run_on_hosts.sh](00-shared-resouces/remote/run_on_hosts.sh) copies a
 script to many machines over ssh and runs it on all of them at the same time. It
 works with any machines you can log in to with an ssh key, not only these VMs.
 For example, llama.cpp on every running vgpu-proxy VM:
 
 ```bash
 cd 03-vgpu-proxy
-R=../00-shared-resouces/utility/remote/run_on_hosts.sh
-LLAMA=../00-shared-resouces/utility/llama/load_llamacpp.sh
+R=../00-shared-resouces/remote/run_on_hosts.sh
+LLAMA=../00-shared-resouces/llama/load_llamacpp.sh
 $R -u ubuntu --any-host-key -H "$(./spawn_vms.sh ips)" --detach --wait-port 8000 $LLAMA
 $R -u ubuntu --any-host-key -H "$(./spawn_vms.sh ips)" --stop $LLAMA       # stop the servers
 ```

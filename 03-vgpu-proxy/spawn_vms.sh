@@ -36,6 +36,7 @@ check_gpu() {
 start() {
     local n="$1" i ip
     check_gpu
+    pin_to_workload_cpus          # daemons, proxies and VMs started below: WORKLOAD_CPUS (config.sh)
     [[ $(git -C "$REPO" rev-parse HEAD) == "$VGPU_PROXY_COMMIT"* ]] \
         || echo "warning: vgpu-proxy is not at $VGPU_PROXY_COMMIT (VGPU_PROXY_COMMIT in config.sh)"
 
@@ -64,7 +65,7 @@ start() {
         die "VM $i does not answer on $ip; see: $VM_SH --vm $i log"
     done
     "$VM_SH" status
-    echo "$n VM(s) up: $VM_CPUS vCPUs, $VM_MEMORY RAM and a $VRAM_QUOTA_GIB GiB VRAM quota for each one started now"
+    echo "$n VM(s) up on host CPUs ${WORKLOAD_CPUS:-all}: $VM_CPUS vCPUs, $VM_MEMORY RAM and a $VRAM_QUOTA_GIB GiB VRAM quota for each one started now"
 }
 
 ip_of() { "$VM_SH" --vm "$1" net | grep -oE 'at [0-9.]+' | cut -c4-; }
