@@ -1,0 +1,32 @@
+# The vLLM image for every container: Ubuntu 26.04, and vLLM with its own ROCm
+# (Python wheels from wheels.vllm.ai) and the model, installed by the same
+# load_vllm.sh as the VMs. So all environments serve the same vLLM and model.
+# No kernel driver: the container uses the host's amdgpu through /dev/kfd and
+# one /dev/dri/renderD* node. Build with SERVER=vllm ./build_image.sh, not by hand.
+FROM docker.io/library/ubuntu:26.04
+
+ARG APT_MIRROR=""
+ARG GPU_ARCH=gfx1201
+RUN if [ -n "$APT_MIRROR" ]; then \
+        sed -i "s|http://archive.ubuntu.com/ubuntu/\?|$APT_MIRROR|; s|http://security.ubuntu.com/ubuntu/\?|$APT_MIRROR|" \
+            /etc/apt/sources.list.d/ubuntu.sources; \
+    fi \
+ && apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        sudo ca-certificates curl python3 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN id ubuntu >/dev/null 2>&1 || useradd -m -s /bin/bash ubuntu; \
+    echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ubuntu && chmod 440 /etc/sudoers.d/ubuntu
+USER ubuntu
+WORKDIR /home/ubuntu
+COPY --chown=ubuntu:ubuntu load_vllm.sh /home/ubuntu/load_vllm.sh
+# No GPU is needed to build. uv's download cache is not kept in the image.
+# load_vllm.sh also installs gcc and the libraries PyTorch needs, with apt.
+RUN GPU_ARCH="$GPU_ARCH" bash load_vllm.sh install \
+ && bash load_vllm.sh version \
+ && rm -rf /home/ubuntu/.cache/uv && sudo rm -rf /var/lib/apt/lists/*
+
+# PORT is set for each container by spawn_containers.sh.
+ENV PORT=8000 GPU_ARCH=$GPU_ARCH
+CMD ["bash", "/home/ubuntu/load_vllm.sh"]

@@ -29,8 +29,9 @@ quota, and VRAM another container has freed.
 |---|---|
 | `container.conf` | Settings: podman, image name, ports, the card's render node. Size comes from `../config.sh` |
 | `Containerfile` | The image: Ubuntu 26.04, ROCm userspace, and llama.cpp and the model from `load_llamacpp.sh` |
-| `build_image.sh` | Build the image once (about 10 min); `digest` prints its id for the results |
-| `spawn_containers.sh` | `start N`, `stop`, `status`, `ports`, `exec I` |
+| `Containerfile.vllm` | The vLLM image (about 22 GB): Ubuntu 26.04, and vLLM with its own ROCm and the model from `load_vllm.sh` |
+| `build_image.sh` | Build the image once (about 10 min); `digest` prints its id for the results. `SERVER=vllm` for the vLLM image |
+| `spawn_containers.sh` | `start N`, `stop`, `status`, `ports`, `exec I`. `SERVER=vllm` serves vLLM, with `VLLM_MEMORY` RAM each |
 | `terminate_all_containers.sh` | Stop and remove all of them, killing whatever does not stop |
 | `env.sh` * | `up N` / `endpoints` / `down`, like the other environments |
 | `isolation/` * | E4 tests |

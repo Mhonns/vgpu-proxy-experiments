@@ -25,6 +25,14 @@ VM_MEMORY="${VM_MEMORY:-4G}"                 # proposed
 VRAM_QUOTA_GIB="${VRAM_QUOTA_GIB:-4}"        # vgpu-proxy only
 VRAM_WAIT_SECS="${VRAM_WAIT_SECS:-60}"       # vgpu-proxy only; then "does not fit"
 
+# vLLM (run.sh --m vllm-ttft). One vLLM server needs about 6 GB of RAM and 3.5 GiB
+# of VRAM (KV_CACHE_BYTES of KV cache, 4 requests at a time). Each vgpu-proxy VM
+# and container gets VLLM_MEMORY instead of VM_MEMORY; the baseline VM, which runs
+# all N servers, gets VM_CPUS and VLLM_MEMORY times the largest N.
+VLLM_MEMORY="${VLLM_MEMORY:-8G}"
+# The vLLM install on the host that runs "vllm bench serve" (run.sh installs it if missing).
+VLLM_CLIENT_VENV="${VLLM_CLIENT_VENV:-$HOME/vllm-venv}"
+
 # Host CPUs. The measuring client (run.sh --measure-from host) gets its own
 # physical core; every VM, vgpu-proxy daemon and container runs on the others.
 # CPU 15 and 31 are the two threads of one core on the EPYC 9124

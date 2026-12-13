@@ -207,7 +207,8 @@ vgpu-proxy-experiments/
 │   ├── measurement/measure_ttft_ports.py   the same on N ports at once (baseline, N > 1)
 │   ├── measurement/host_measure_ttft.py    time to first token of N servers at once, from the host
 │   ├── visualization/latency.py            mean TTFT by N: vgpu-proxy, baseline processes, containers
-│   └── visualization/fairness.py           how evenly N servers share the GPU, and the worst pairs
+│   ├── visualization/fairness.py           how evenly N servers share the GPU, and the worst pairs
+│   └── visualization/dependency.py         storage on the host and per guest, and the total by N
 ├── 01-baseline/
 │   ├── vm.conf                    VM settings: GPU, tap, disk size
 │   ├── power_vm.sh                start (creates it the first time) or stop the VM
@@ -299,6 +300,7 @@ saves its rows to `results/amd-r9700/<d-m-yyyy>/<NAME>-baseline.csv` or
 | Name | Tool | Measures |
 |---|---|---|
 | `ttft` | [measure_ttft.py](00-shared-resouces/measurement/measure_ttft.py) | Time to first token, one request at a time |
+| `vllm-ttft` | [host_measure_vllm_ttft.py](00-shared-resouces/measurement/host_measure_vllm_ttft.py) | The same with vLLM servers and `vllm bench serve`, always from the host ([Measuring with vLLM](#measuring-with-vllm)) |
 
 The baseline with N > 1 also needs `measure_<NAME>_ports.py`, which runs the same
 measurement on N servers (ports) at once. For `ttft` that is
@@ -391,6 +393,47 @@ as glidex's) are not limited and can still use the client's CPUs.
   `measure_ttft.py` agree: 39.4 and 39.1 ms on the same container, both from the host.)
 - The baseline's servers still share the one VM's `VM_CPUS`, but the client no
   longer does: from the host, no environment's client uses the VMs' CPUs.
+
+## Measuring with vLLM
+
+```bash
+./run.sh --platform amd-r9700 --m vllm-ttft baseline   --n "1 2 3 4 5 6 7 8"
+./run.sh --platform amd-r9700 --m vllm-ttft vgpu-proxy --n "1 2 3 4 5 6 7 8"
+./run.sh --platform amd-r9700 --m vllm-ttft container  --n "1 2 3 4 5 6 7 8"
+```
+
+A `--m` name that starts with `vllm` makes every VM and container serve vLLM
+([load_vllm.sh](00-shared-resouces/vllm/load_vllm.sh)) instead of llama.cpp. The
+steps, ports and result folder are the same as with `ttft`. The client is
+`vllm bench serve` on the host, always: `--measure-from` is ignored.
+
+| | What happens |
+|---|---|
+| Servers | `load_vllm.sh`: vLLM 0.34.0 for ROCm, `Qwen/Qwen3.5-0.8B` at a pinned revision, `--enforce-eager`, 1 GiB of KV cache, 4 requests at a time, no prefix cache. `version` must match the pins in every VM and container, and is written to `vllm-build.txt` |
+| Client | [host_measure_vllm_ttft.py](00-shared-resouces/measurement/host_measure_vllm_ttft.py) on `CLIENT_CPUS`: one `vllm bench serve` per server (random prompts of `INPUT_TOKENS`, `OUTPUT_TOKENS` out, one request at a time, `--seed`), all started together after a warm-up. It runs from `VLLM_CLIENT_VENV` (default `~/vllm-venv`), which the first run installs (20 GB), with no GPU visible |
+| baseline | One VM runs all N servers, so it gets `VM_CPUS` and `VLLM_MEMORY` times the largest N (8 servers: 16 vCPUs, 64 GB) |
+| vgpu-proxy | Each VM gets `VLLM_MEMORY` (8 GB). vLLM is installed only in VM 1, whose disk then becomes `images/base.raw` (`vm.sh template`); VMs 2 and up are recreated as copy-on-write overlays of it. **A VM made before that has its disk deleted** (it held only llama.cpp) |
+| container | A second image, `localhost/vgpu-exp-vllm:0.34.0` ([Containerfile.vllm](02-container-env/Containerfile.vllm), about 20 GB), each container with `VLLM_MEMORY`. `SERVER=vllm ./02-container-env/build_image.sh` builds it by hand |
+
+One vLLM server takes about 6 GB of RAM and 3.5 GiB of VRAM, so 8 fit on the
+32 GiB R9700 and each fits the 4 GiB vgpu-proxy quota. With 4 GB per VM, vLLM
+does not start; that is why it has its own `VLLM_MEMORY`.
+
+Results go to `vllm-ttft-<environment>.csv`, one row per request:
+
+| Column | Meaning |
+|---|---|
+| `tries` | 1, 2, ... for each server |
+| `ttft` | Time to first token, ms |
+| `tpot` | Time per output token after the first, ms |
+| `itl` | Mean time between tokens, ms |
+| `e2el` | The whole request, ms |
+| `input_tokens`, `output_tokens` | As sent and received |
+| `time_stamp` | When the request was sent, UTC |
+| `n_vms`, `vm` | N, and which server |
+
+`vllm bench serve`'s own JSON (every token time) and log of each server are kept
+in `raw/vllm-ttft-<environment>-N<N>-<time>/`, which is not committed.
 
 ## Running the baseline
 
@@ -554,14 +597,40 @@ VMs, containers or processes share the GPU, from the CSV files of a day. It writ
 It uses Jain's index, `(x1 + ... + xN)^2 / (N * (x1^2 + ... + xN^2))`: 1 when every
 server gets the same, 1/N when one server gets everything.
 
-| Measure | x for each server | Worst pair |
-|---|---|---|
-| Work | Requests per second while all N servers were busy: its share of the GPU | Most work / least work |
-| TTFT | 1 / mean time to first token | Slowest / fastest |
+Here x is the work done by each server: its requests per second while all N servers
+were busy, which is its share of the GPU. The worst pair is most work / least work.
 
 One badly treated server can hide in Jain's index, so the report also names the
 worst pair at each N (such as `VM 3 / VM 2 = 3.49x`) and lists the least fair N of
 each environment.
+
+## Measuring storage
+
+```bash
+uv run 00-shared-resouces/visualization/dependency.py results/amd-r9700/<d-m-yyyy>
+uv run 00-shared-resouces/visualization/dependency.py results/amd-r9700/<d-m-yyyy> --measure   # measure again
+```
+
+[dependency.py](00-shared-resouces/visualization/dependency.py) shows how much storage
+each environment needs, and for what. Run it on the host, after each environment has
+run once, with the passthrough VM and vgpu-proxy VM 1 stopped. It starts no VM and
+needs no `sudo`: it reads the VM disks read-only and lists the files of the container
+image in a temporary container. It writes to that folder:
+
+| File | What it shows |
+|---|---|
+| `storage.csv` | The measured sizes, by environment and component |
+| `dependency-stack.png` | Storage on the host and per guest: driver, firmware, ROCm, vgpu-proxy, llama.cpp, model, build tools, Ubuntu |
+| `dependency-tenants.png` | Total for N tenants, **calculated** as host + N × per guest |
+
+- Passthrough tenants are processes in one VM, so its disk is stored once.
+- All containers share one image. Each adds only its writable layer.
+- Each vgpu-proxy VM has a full disk of its own. `load_llamacpp.sh` also installs
+  ROCm there to build llama.cpp, but it is not needed to run it: with ROCm and the
+  `amdgpu` module deleted, llama.cpp still ran on the GPU. The chart shows both
+  hatched, as unused.
+- Left out: the host's own Ubuntu, `apt`'s downloads and package lists, and kernels
+  installed later by automatic updates.
 
 ## Planned usage
 
@@ -571,6 +640,7 @@ each environment.
 ./run.sh --platform amd-r9700 baseline --n "1 2 4 8"            # sharing cost (E3)
 uv run 00-shared-resouces/visualization/latency.py results/amd-r9700/<d-m-yyyy>   # mean TTFT by N
 uv run 00-shared-resouces/visualization/fairness.py results/amd-r9700/<d-m-yyyy>  # fairness by N
+uv run 00-shared-resouces/visualization/dependency.py results/amd-r9700/<d-m-yyyy>  # storage by component and by N
 ```
 
 Add `--dry-run` to check the settings and print the plan without running it.

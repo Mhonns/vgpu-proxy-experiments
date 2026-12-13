@@ -8,9 +8,15 @@
 #   ./run.sh --platform amd-r9700 --m ttft container --n "1 2 4 8"
 #   ./run.sh --platform amd-r9700 vgpu-proxy --n "1 2 4 8" --dry-run
 #   ./run.sh --platform amd-r9700 --measure-from host baseline --n "1 2 4 8"
+#   ./run.sh --platform amd-r9700 --m vllm-ttft vgpu-proxy --n "1 2 4 8"
 #
 # --m NAME: the measurement. It is the tool
-# 00-shared-resouces/measurement/measure_<NAME>.py (default: ttft).
+# 00-shared-resouces/measurement/measure_<NAME>.py (default: ttft), or
+# host_measure_<NAME>.py with --measure-from host ("-" in NAME is "_" in the file name).
+# A NAME that starts with vllm (vllm-ttft) serves vLLM instead of llama.cpp in every
+# VM and container, from 00-shared-resouces/vllm/load_vllm.sh, and measures with
+# "vllm bench serve" on the host, always (--measure-from is ignored). See
+# "Measuring with vLLM" in README.md.
 #
 # --measure-from vm|host: where the measurement runs (default: vm).
 #   vm:   inside each VM or container, against its own servers.
@@ -46,8 +52,9 @@
 # runs the measurement in all of them at once, and adds their rows to
 # results/<platform>/<d-m-yyyy>/<NAME>-container.csv (n_vms and vm: containers).
 #
-# CSV columns: the tool's own (ttft: tries, ttft in ms, time_stamp in UTC), then
-# n_vms and vm (baseline: the number of servers, and which server). Later runs on the same day add rows to the same file. The
+# CSV columns: the tool's own (ttft: tries, ttft in ms, time_stamp in UTC; vllm-ttft
+# also tpot, itl, e2el, input_tokens, output_tokens), then n_vms and vm (baseline:
+# the number of servers, and which server). Later runs on the same day add rows to the same file. The
 # summary (ttft: mean, p50, p95, p99) is printed only.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -74,19 +81,31 @@ done
 
 source ./config.sh
 [[ -f platforms/$platform.sh ]] || die "no platforms/$platform.sh"
-TOOL="00-shared-resouces/measurement/measure_$measure.py"
+[[ $measure =~ ^[a-z0-9][a-z0-9_-]*$ && $measure != *_ports ]] || die "--m: not a measurement name: '$measure'"
+TOOL="00-shared-resouces/measurement/measure_${measure//-/_}.py"
 # measure_<NAME>_ports.py is the same measurement on several ports (baseline, N > 1).
-[[ $measure =~ ^[a-z0-9_]+$ && $measure != *_ports && -f $TOOL ]] || die "no measurement '$measure' (no $TOOL). Available: $(ls 00-shared-resouces/measurement/ | sed -n 's/^measure_\(.*\)\.py$/\1/p' | grep -v '_ports$' | xargs)"
 PORTS_TOOL="${TOOL%.py}_ports.py"
 # The same measurement from the host, for all servers at once (--measure-from host).
 HOST_TOOL="${TOOL%/*}/host_${TOOL##*/}"
+available() { ls 00-shared-resouces/measurement/ | sed -n "s/^$1\(.*\)\.py\$/\1/p" | grep -v '_ports$' | tr _ - | xargs; }
+# vLLM is always measured with vllm bench on the host, so --measure-from does not apply.
+[[ $measure != vllm* ]] || measure_from=host
 case $measure_from in
-    vm) SUFFIX="" ;;
+    vm) SUFFIX=""
+        [[ -f $TOOL ]] || die "no measurement '$measure' in the VMs (no $TOOL). Available: $(available measure_); from the host: $(available host_measure_)" ;;
     host) SUFFIX="-from-host"
-          [[ -f $HOST_TOOL ]] || die "--measure-from host needs $HOST_TOOL"
+          [[ -f $HOST_TOOL ]] || die "no measurement '$measure' from the host (no $HOST_TOOL). Available: $(available host_measure_)"
           command -v taskset >/dev/null || die "--measure-from host needs taskset (util-linux)" ;;
     *) die "--measure-from must be vm or host (got '$measure_from')" ;;
 esac
+# What every VM and container serves: vLLM for a vllm* measurement, else llama.cpp.
+if [[ $measure == vllm* ]]; then
+    SERVER=vllm SERVE_SCRIPT=vllm/load_vllm.sh SERVER_PROC=vllm START_SECS=900
+    SUFFIX=""                     # vllm-ttft-<environment>.csv: there is no "from the VM" variant to tell apart
+else
+    SERVER=llama SERVE_SCRIPT=llama/load_llamacpp.sh SERVER_PROC=llama-server START_SECS=300
+fi
+SERVE_NAME="${SERVE_SCRIPT##*/}"
 source "platforms/$platform.sh"
 [[ $VM_CPUS =~ ^[1-9][0-9]*$ ]] || die "VM_CPUS must be a number of vCPUs (got '$VM_CPUS')"
 [[ $VM_MEMORY =~ ^[1-9][0-9]*[MG]$ ]] || die "VM_MEMORY needs a unit, such as 32G or 4096M (got '$VM_MEMORY'; a bare number is bytes)"
@@ -108,10 +127,11 @@ today() { TZ="$RESULTS_TZ" date +%-d-%-m-%Y; }
 # load_llamacpp.sh version fails if they are not the pins, so baseline and
 # vgpu-proxy always measure the same build and the same model file.
 # $1 env, $2 N, $3 VM, $4 its version line
-record_build() { echo "$(date -u +%FT%TZ) $1 n_vms=$2 vm=$3 measured_from=$measure_from $4" >> "$out_dir/llama-build.txt"; }
+# vLLM: the same with load_vllm.sh version, in vllm-build.txt.
+record_build() { echo "$(date -u +%FT%TZ) $1 n_vms=$2 vm=$3 measured_from=$measure_from $4" >> "$out_dir/$SERVER-build.txt"; }
 measure_args() {
     case $measure in
-        ttft) echo --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" --seed "$SEED" ;;
+        ttft|vllm-ttft) echo --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" --seed "$SEED" ;;
     esac
 }
 
@@ -364,7 +384,12 @@ if [[ $measure_from == host ]]; then
 else
     echo "measurement: $measure ($TOOL, in each VM) -> ${dir:-results/$platform/$(today)}/$measure-$env.csv"
 fi
-echo "llama.cpp:   $(script_default 00-shared-resouces/llama/load_llamacpp.sh LLAMA_COMMIT | cut -c1-12), model $(script_default 00-shared-resouces/llama/load_llamacpp.sh MODEL_FILE) (same in every VM; checked before measuring)"
+if [[ $SERVER == vllm ]]; then
+    echo "vLLM:        $(script_default 00-shared-resouces/vllm/load_vllm.sh VLLM_VERSION)+$(script_default 00-shared-resouces/vllm/load_vllm.sh ROCM_TAG), model $(script_default 00-shared-resouces/vllm/load_vllm.sh MODEL) (same in every VM; checked before measuring)"
+    echo "client:      vllm bench serve from $VLLM_CLIENT_VENV (installed first if missing)"
+else
+    echo "llama.cpp:   $(script_default 00-shared-resouces/llama/load_llamacpp.sh LLAMA_COMMIT | cut -c1-12), model $(script_default 00-shared-resouces/llama/load_llamacpp.sh MODEL_FILE) (same in every VM; checked before measuring)"
+fi
 echo "repetitions: $REPS"
 for i in $n; do
     if [[ $env == vgpu-proxy ]]; then
@@ -373,7 +398,7 @@ for i in $n; do
     elif [[ $env == container ]]; then
         echo "  N=$i: $i containers on the host's $HOST_DRIVER, no VRAM limit"
     else
-        echo "  N=$i: 1 VM, $i llama.cpp servers"
+        echo "  N=$i: 1 VM, $i $SERVER servers"
     fi
     if [[ $measure_from == host ]]; then
         case $env in
@@ -383,6 +408,19 @@ for i in $n; do
         esac
     fi
 done
+# Memory of each VM or container, and of the baseline VM that runs all N servers.
+max_n="$(tr ' ' '\n' <<<"$n" | sort -n | tail -n1)"
+if [[ $SERVER == vllm ]]; then
+    [[ $VLLM_MEMORY =~ ^([1-9][0-9]*)([MG])$ ]] || die "VLLM_MEMORY needs a unit, such as 8G (got '$VLLM_MEMORY')"
+    TENANT_MEMORY="$VLLM_MEMORY"
+    BASELINE_CPUS=$(( VM_CPUS * max_n )) BASELINE_MEMORY="$(( BASH_REMATCH[1] * max_n ))${BASH_REMATCH[2]}"
+else
+    TENANT_MEMORY="$VM_MEMORY" BASELINE_CPUS="$VM_CPUS" BASELINE_MEMORY="$VM_MEMORY"
+fi
+case $env in
+    baseline) echo "VM size:     $BASELINE_CPUS vCPUs, $BASELINE_MEMORY RAM for all servers" ;;
+    *) echo "size:        $VM_CPUS CPUs, $TENANT_MEMORY RAM for each" ;;
+esac
 (( dry )) && exit 0
 
 # ---------------------------------------------------------------------------
@@ -438,25 +476,28 @@ clean_baseline() {
     "${sudo[@]}" "$B/clean_vm.sh"
 }
 
-# Stop every llama-server in the VM, then start $1 of them on ports 8000 and up,
-# and wait until all answer. Each is load_llamacpp.sh with its own PORT and log.
+# Stop every server in the VM, then start $1 of them on ports 8000 and up, and wait
+# until all answer. Each is load_llamacpp.sh (or load_vllm.sh) with its own PORT and log.
+# The pattern of the servers' processes: llama-server, or vLLM's server and its engine.
+server_pattern() { [[ $SERVER == vllm ]] && echo '[v]llm-venv/bin/vllm serve|[V]LLM::' || echo '^[l]lama-server|/[l]lama-server '; }
 start_servers() {
-    local N=$1 port end
-    vm_ssh 'pkill -x llama-server; for _ in $(seq 30); do pgrep -x llama-server >/dev/null || exit 0; sleep 1; done; pkill -9 -x llama-server; sleep 1' || true
+    local N=$1 port end pat
+    pat="$(server_pattern)"
+    vm_ssh "pkill -f '$pat'; for _ in \$(seq 30); do pgrep -f '$pat' >/dev/null || exit 0; sleep 1; done; pkill -9 -f '$pat'; sleep 1" || true
     for (( port = 8000; port < 8000 + N; port++ )); do
-        vm_ssh "PORT=$port setsid nohup bash load_llamacpp.sh > llama-server-$port.log 2>&1 < /dev/null & echo \$! > llama-server-$port.pid"
+        vm_ssh "PORT=$port setsid nohup bash $SERVE_NAME > $SERVER_PROC-$port.log 2>&1 < /dev/null & echo \$! > $SERVER_PROC-$port.pid"
     done
-    end=$(( SECONDS + 300 ))
+    end=$(( SECONDS + START_SECS ))
     for (( port = 8000; port < 8000 + N; port++ )); do
         until vm_ssh "curl -sf --noproxy '*' http://127.0.0.1:$port/health" >/dev/null 2>&1; do
-            if (( SECONDS >= end )) || ! vm_ssh "kill -0 \$(cat llama-server-$port.pid)" 2>/dev/null; then
-                vm_ssh tail -n 20 "llama-server-$port.log" >&2 || true
-                die "llama-server on port $port did not come up; log in the VM: ~/llama-server-$port.log"
+            if (( SECONDS >= end )) || ! vm_ssh "kill -0 \$(cat $SERVER_PROC-$port.pid)" 2>/dev/null; then
+                vm_ssh tail -n 20 "$SERVER_PROC-$port.log" >&2 || true
+                die "$SERVER_PROC on port $port did not come up; log in the VM: ~/$SERVER_PROC-$port.log"
             fi
             sleep 3
         done
     done
-    echo "$N llama-server(s) are up"
+    echo "$N $SERVER server(s) are up"
 }
 
 run_baseline() {
@@ -473,8 +514,8 @@ run_baseline() {
     step "1/6 clean the baseline VM"
     clean_baseline
 
-    step "2/6 start the baseline VM ($VM_CPUS vCPUs, $VM_MEMORY RAM)"
-    "$B/power_vm.sh" start
+    step "2/6 start the baseline VM ($BASELINE_CPUS vCPUs, $BASELINE_MEMORY RAM)"
+    VM_CPUS="$BASELINE_CPUS" VM_MEMORY="$BASELINE_MEMORY" "$B/power_vm.sh" start
     # First boot: cloud-init installs the GPU firmware, then reboots once. That
     # boot can be over before ssh first answers, so count boots in the journal.
     echo "waiting for the VM to boot, install the GPU firmware and reboot..."
@@ -498,17 +539,19 @@ run_baseline() {
         vm_ssh test -e /dev/kfd || die "still no /dev/kfd in the VM; check: ./01-baseline/ssh_vm.sh 'sudo dmesg | grep amdgpu'"
     fi
 
-    step "4/6 install llama.cpp (the first build takes about 10 min)"
-    copy_in "$U/llama/load_llamacpp.sh" load_llamacpp.sh
-    vm_ssh bash load_llamacpp.sh install
-    build="$(vm_ssh bash load_llamacpp.sh version)" || die "the VM does not have the pinned llama.cpp and model (see above)"
+    step "4/6 install $SERVER (the first install takes about 10 min)"
+    copy_in "$U/$SERVE_SCRIPT" "$SERVE_NAME"
+    vm_ssh bash "$SERVE_NAME" install
+    build="$(vm_ssh bash "$SERVE_NAME" version)" || die "the VM does not have the pinned $SERVER and model (see above)"
     echo "$build"
-    copy_in "$ROOT/$TOOL" "${TOOL##*/}"
-    [[ ! -f $ROOT/$PORTS_TOOL ]] || copy_in "$ROOT/$PORTS_TOOL" "${PORTS_TOOL##*/}"
+    if [[ $measure_from == vm ]]; then
+        copy_in "$ROOT/$TOOL" "${TOOL##*/}"
+        [[ ! -f $ROOT/$PORTS_TOOL ]] || copy_in "$ROOT/$PORTS_TOOL" "${PORTS_TOOL##*/}"
+    fi
 
     local N
     for N in $n; do
-        step "N=$N 5/6 start $N llama.cpp server(s) on ports 8000-$(( 8000 + N - 1 )), all on the one GPU"
+        step "N=$N 5/6 start $N $SERVER server(s) on ports 8000-$(( 8000 + N - 1 )), all on the one GPU"
         start_servers "$N"
         record_build baseline "$N" "1-$N" "$build"
 
@@ -533,9 +576,9 @@ run_baseline() {
         fi
         echo "added $(( $(wc -l < "$tmp") > 0 ? $(wc -l < "$tmp") - 1 : 0 )) rows to $out"
         rm -f "$tmp"
-        (( rc == 0 )) || die "$measure failed on at least one server (see above); the others' rows are saved. Logs in the VM: ~/llama-server-<port>.log"
+        (( rc == 0 )) || die "$measure failed on at least one server (see above); the others' rows are saved. Logs in the VM: ~/$SERVER_PROC-<port>.log"
     done
-    echo "The VM and its $N llama-server(s) are still running. Stop with: ./01-baseline/power_vm.sh stop"
+    echo "The VM and its $N $SERVER server(s) are still running. Stop with: ./01-baseline/power_vm.sh stop"
 }
 
 # ---------------------------------------------------------------------------
@@ -576,6 +619,33 @@ if [ -n "$APT_MIRROR" ] && grep -q "archive.ubuntu.com" /etc/apt/sources.list.d/
 fi
 '
 
+# vLLM takes about 20 GB in each VM, too much for 8 full disks. So it is installed
+# once, in VM 1, whose disk then becomes the base of the others (vm.sh template):
+# VMs 2 and up are copy-on-write overlays of it, as 03-vgpu-proxy/README.md describes.
+BASE_RAW="$V/vgpu-proxy/vm/images/base.raw"
+prepare_vgpu_vllm() {  # $1: the largest N
+    local i
+    if [[ ! -f $BASE_RAW ]]; then
+        step "vLLM 1/2 install vLLM in VM 1 only (about 10 min), then make its disk the base of VMs 2 and up"
+        "$V/terminate_all_vms.sh"
+        VM_MEMORY="$TENANT_MEMORY" "$V/spawn_vms.sh" start 1
+        ips="$(guest_ip 1)"
+        on_all -e APT_MIRROR="$mirror" "$prep"
+        on_all "$U/$SERVE_SCRIPT" install
+        v_ssh "$ips" bash "$SERVE_NAME" version || die "VM 1 does not have the pinned vLLM and model (see above)"
+        "$V/terminate_all_vms.sh"
+        "$VM_SH" --vm 1 template
+    fi
+    # VMs set up before base.raw existed have a full disk of their own, without vLLM.
+    # Recreate them as overlays: their old disk (llama.cpp and logs) is deleted.
+    for (( i = 2; i <= $1; i++ )); do
+        if "$VM_SH" status | awk -v i="$i" '$1 == "vm" && $2 == i && / raw /' | grep -q .; then
+            echo "VM $i: recreating it as an overlay of base.raw (its own disk is deleted)"
+            "$VM_SH" --vm "$i" setup >/dev/null
+        fi
+    done
+}
+
 run_vgpu() {
     [[ -x $VM_SH ]] || die "missing $VM_SH (clone vgpu-proxy, see 03-vgpu-proxy/README.md)"
     local out_dir="${dir:-results/$platform/$(today)}"
@@ -592,25 +662,26 @@ run_vgpu() {
     stop_baseline
     ! command -v "$(ctr_var PODMAN)" >/dev/null || "$ROOT/02-container-env/terminate_all_containers.sh"
     "$V/return_gpu.sh"
+    [[ $SERVER != vllm ]] || prepare_vgpu_vllm "$max_n"
 
     for N in $n; do
         step "N=$N 1/4 stop all vgpu-proxy VMs"
         "$V/terminate_all_vms.sh"
 
-        step "N=$N 2/4 start $N VMs sharing GPU $GPU_PCI ($VM_CPUS vCPUs, $VM_MEMORY RAM, $VRAM_QUOTA_GIB GiB VRAM quota each)"
-        "$V/spawn_vms.sh" start "$N"
+        step "N=$N 2/4 start $N VMs sharing GPU $GPU_PCI ($VM_CPUS vCPUs, $TENANT_MEMORY RAM, $VRAM_QUOTA_GIB GiB VRAM quota each)"
+        VM_MEMORY="$TENANT_MEMORY" "$V/spawn_vms.sh" start "$N"
         ips=""
         for (( i = 1; i <= N; i++ )); do ips+="$(guest_ip "$i") "; done
 
-        step "N=$N 3/4 install llama.cpp where it is missing, then start the servers (a new VM takes about 10 min)"
+        step "N=$N 3/4 install $SERVER where it is missing, then start the servers (a new VM takes about 10 min)"
         on_all -e APT_MIRROR="$mirror" "$prep"
-        on_all "$U/llama/load_llamacpp.sh" install
-        on_all --detach --wait-port 8000 --wait-secs 300 "$U/llama/load_llamacpp.sh"
+        on_all "$U/$SERVE_SCRIPT" install
+        on_all --detach --wait-port 8000 --wait-secs "$START_SECS" "$U/$SERVE_SCRIPT"
         i=0
         for ip in $ips; do                        # run_on_hosts.sh left the script in each home folder
             i=$(( i + 1 ))
-            build="$(v_ssh "$ip" bash load_llamacpp.sh version)" \
-                || die "VM $i ($ip) does not serve the pinned llama.cpp and model (see above)"
+            build="$(v_ssh "$ip" bash "$SERVE_NAME" version)" \
+                || die "VM $i ($ip) does not serve the pinned $SERVER and model (see above)"
             echo "VM $i: $build"
             record_build vgpu-proxy "$N" "$i" "$build"
         done
@@ -654,7 +725,7 @@ run_vgpu() {
         (( ! fail )) || die "$tool failed in at least one VM (see above); the others' rows are saved"
     done
     rm -f "$prep"
-    echo "The VMs and llama-servers are still running. Stop with: ./03-vgpu-proxy/terminate_all_vms.sh"
+    echo "The VMs and $SERVER servers are still running. Stop with: ./03-vgpu-proxy/terminate_all_vms.sh"
 }
 
 # ---------------------------------------------------------------------------
@@ -678,19 +749,19 @@ run_container() {
     [[ ! -d $V/vgpu-proxy ]] || "$V/terminate_all_vms.sh"      # their disks are kept
     "$V/return_gpu.sh"                         # asks for sudo only if the GPU is on vfio-pci
 
-    step "1 build the container image if it is missing (about 10 min)"
-    "$C/build_image.sh"
+    step "1 build the $SERVER container image if it is missing (about 10 min)"
+    SERVER="$SERVER" "$C/build_image.sh"
 
     for N in $n; do
         step "N=$N 1/3 stop all containers"
         "$C/terminate_all_containers.sh"
 
-        step "N=$N 2/3 start $N containers sharing GPU $GPU_PCI ($VM_CPUS CPUs, $VM_MEMORY RAM each)"
-        "$C/spawn_containers.sh" start "$N"
+        step "N=$N 2/3 start $N containers sharing GPU $GPU_PCI ($VM_CPUS CPUs, $TENANT_MEMORY RAM each)"
+        SERVER="$SERVER" "$C/spawn_containers.sh" start "$N"
         for (( i = 1; i <= N; i++ )); do
             name="$(PLATFORM="$platform" bash -c "source '$C/container.conf' && name_of $i")"
-            build="$("$podman" exec "$name" bash load_llamacpp.sh version)" \
-                || die "container $i does not serve the pinned llama.cpp and model (see above); rebuild: ./02-container-env/build_image.sh --force"
+            build="$("$podman" exec "$name" bash "$SERVE_NAME" version)" \
+                || die "container $i does not serve the pinned $SERVER and model (see above); rebuild: SERVER=$SERVER ./02-container-env/build_image.sh --force"
             echo "container $i: $build"
             record_build container "$N" "$i" "$build"
         done
@@ -731,7 +802,7 @@ run_container() {
         echo "added $rows rows to $out"
         (( ! fail )) || die "$tool failed in at least one container (see above); the others' rows are saved"
     done
-    echo "The containers and llama-servers are still running. Stop with: ./02-container-env/terminate_all_containers.sh"
+    echo "The containers and $SERVER servers are still running. Stop with: ./02-container-env/terminate_all_containers.sh"
 }
 
 # ---------------------------------------------------------------------------
@@ -746,7 +817,7 @@ cpus_of() {  # "0-2,5" -> one CPU number per line
 check_pinning() {
     [[ -n $CLIENT_CPUS && -n $WORKLOAD_CPUS ]] || { echo "note: CPU pinning is off (CLIENT_CPUS or WORKLOAD_CPUS is empty)"; return 0; }
     local pid allowed bad=0
-    for pid in $(pgrep -f -- "--api-socket path=$ROOT/|--api-socket path=$V/|vgpu-host-daemon|^/home/ubuntu/llama.cpp/build/bin/llama-server"); do
+    for pid in $(pgrep -f -- "--api-socket path=$ROOT/|--api-socket path=$V/|vgpu-host-daemon|^/home/ubuntu/llama.cpp/build/bin/llama-server|^/home/ubuntu/vllm-venv/bin/|^VLLM::"); do
         allowed="$(awk '/^Cpus_allowed_list:/ {print $2}' "/proc/$pid/status" 2>/dev/null)" || continue
         [[ -n $allowed ]] || continue
         if [[ -n $(comm -12 <(cpus_of "$allowed" | sort) <(cpus_of "$CLIENT_CPUS" | sort)) ]]; then
@@ -757,9 +828,20 @@ check_pinning() {
     (( ! bad )) || echo "warning: started before pinning? Stop it and run again; results may be disturbed" >&2
 }
 
+# vllm bench runs from a vLLM install on the host. The first vLLM run installs it.
+ensure_vllm_client() {
+    [[ $SERVER == vllm ]] || return 0
+    step "the vLLM client on the host: $VLLM_CLIENT_VENV (the first install takes about 10 min, 20 GB)"
+    VENV="$VLLM_CLIENT_VENV" bash "$U/vllm/load_vllm.sh" install 2>&1 | tail -n 1
+    VENV="$VLLM_CLIENT_VENV" bash "$U/vllm/load_vllm.sh" version || die "$VLLM_CLIENT_VENV is not the pinned vLLM (see above)"
+}
+
 host_measure() {  # $1 N, $2 result file, $3 what they are (VMs, servers, containers), then HOST:PORT...
-    local N=$1 out=$2 what=$3 t tmpd rc=0 rows=0
+    local N=$1 out=$2 what=$3 t tmpd rc=0 rows=0 extra=()
     shift 3
+    # vllm bench's own JSON and log of each server, next to the CSV (raw/ is not committed).
+    [[ $SERVER != vllm ]] || extra=(--vllm-venv "$VLLM_CLIENT_VENV"
+        --raw-dir "$(dirname "$out")/raw/$measure-$env-N$N-$(TZ="$RESULTS_TZ" date +%H%M%S)")
     for t in "$@"; do        # the host must reach each server (guest firewall, wrong IP, proxy)
         curl -sf --noproxy '*' -m 5 "http://$t/health" >/dev/null \
             || die "no answer from http://$t/health on the host; is the server up and listening on 0.0.0.0?"
@@ -767,13 +849,13 @@ host_measure() {  # $1 N, $2 result file, $3 what they are (VMs, servers, contai
     check_pinning
     tmpd="$(mktemp -d)"
     ${CLIENT_CPUS:+taskset -c "$CLIENT_CPUS"} python3 "$ROOT/$HOST_TOOL" --targets "$(IFS=,; echo "$*")" \
-        $(measure_args) --csv - > "$tmpd/out.csv" 2> "$tmpd/host.txt" || rc=$?
+        $(measure_args) "${extra[@]}" --csv - > "$tmpd/out.csv" 2> "$tmpd/host.txt" || rc=$?
     cat "$tmpd/host.txt"
     if [[ $(wc -l < "$tmpd/out.csv") -ge 2 ]]; then
         append_csv_server "$tmpd/out.csv" "$out" "$N"
         rows=$(( $(wc -l < "$tmpd/out.csv") - 1 ))
     fi
-    [[ $measure != ttft ]] || summary "$tmpd" "$N" "$what"
+    [[ $measure != *ttft ]] || summary "$tmpd" "$N" "$what"
     rm -rf "$tmpd"
     echo "added $rows rows to $out"
     (( rc == 0 )) || die "$measure failed on at least one server (see above); the others' rows are saved"
@@ -795,6 +877,7 @@ summary() {  # $1: output folder, $2: N, $3: what they are (default VMs)
         }'
 }
 
+[[ $measure_from != host ]] || ensure_vllm_client
 case $env in
     baseline) run_baseline ;;
     container) run_container ;;
