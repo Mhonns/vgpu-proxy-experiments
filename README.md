@@ -409,15 +409,16 @@ steps, ports and result folder are the same as with `ttft`. The client is
 
 | | What happens |
 |---|---|
-| Servers | `load_vllm.sh`: vLLM 0.34.0 for ROCm, `Qwen/Qwen3.5-0.8B` at a pinned revision, `--enforce-eager`, 1 GiB of KV cache, 4 requests at a time, no prefix cache. `version` must match the pins in every VM and container, and is written to `vllm-build.txt` |
+| Servers | `load_vllm.sh`: vLLM 0.34.0 for ROCm, `Qwen/Qwen3.5-0.8B` at a pinned revision, `--enforce-eager`, 1 GiB of KV cache, 4 requests at a time, no prefix cache, text only (`--language-model-only`). `version` must match the pins in every VM and container, and is written to `vllm-build.txt` |
 | Client | [host_measure_vllm_ttft.py](00-shared-resouces/measurement/host_measure_vllm_ttft.py) on `CLIENT_CPUS`: one `vllm bench serve` per server (random prompts of `INPUT_TOKENS`, `OUTPUT_TOKENS` out, one request at a time, `--seed`), all started together after a warm-up. It runs from `VLLM_CLIENT_VENV` (default `~/vllm-venv`), which the first run installs (20 GB), with no GPU visible |
-| baseline | One VM runs all N servers, so it gets `VM_CPUS` and `VLLM_MEMORY` times the largest N (8 servers: 16 vCPUs, 64 GB) |
-| vgpu-proxy | Each VM gets `VLLM_MEMORY` (8 GB). vLLM is installed only in VM 1, whose disk then becomes `images/base.raw` (`vm.sh template`); VMs 2 and up are recreated as copy-on-write overlays of it. **A VM made before that has its disk deleted** (it held only llama.cpp) |
-| container | A second image, `localhost/vgpu-exp-vllm:0.34.0` ([Containerfile.vllm](02-container-env/Containerfile.vllm), about 20 GB), each container with `VLLM_MEMORY`. `SERVER=vllm ./02-container-env/build_image.sh` builds it by hand |
+| baseline | One VM runs all N servers, so it gets `VM_CPUS` and `VM_MEMORY` times the largest N (8 servers: 16 vCPUs, 32 GB). `VM_CPUS` / `VM_MEMORY` given on the command line are used as they are |
+| vgpu-proxy | Each VM gets `VM_CPUS` and `VM_MEMORY`, like for llama.cpp. vLLM is installed only in VM 1, whose disk then becomes `images/base.raw` (`vm.sh template`); VMs 2 and up are recreated as copy-on-write overlays of it. **A VM made before that has its disk deleted** (it held only llama.cpp) |
+| container | A second image, `localhost/vgpu-exp-vllm:0.34.0` ([Containerfile.vllm](02-container-env/Containerfile.vllm), about 20 GB), each container with `VM_CPUS` and `VM_MEMORY`. `SERVER=vllm ./02-container-env/build_image.sh` builds it by hand |
 
-One vLLM server takes about 6 GB of RAM and 3.5 GiB of VRAM, so 8 fit on the
-32 GiB R9700 and each fits the 4 GiB vgpu-proxy quota. With 4 GB per VM, vLLM
-does not start; that is why it has its own `VLLM_MEMORY`.
+One vLLM server takes about 3.5 GB of RAM and 3.5 GiB of VRAM, so it fits the
+default 4 GB VM, 8 fit on the 32 GiB R9700, and each fits the 4 GiB vgpu-proxy
+quota. It fits in 4 GB only because the model's vision encoder is off
+(`--language-model-only`); with it, vLLM runs out of memory while starting.
 
 Results go to `vllm-ttft-<environment>.csv`, one row per request:
 

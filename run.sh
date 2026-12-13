@@ -79,6 +79,9 @@ while (( $# )); do
 done
 [[ -n $platform && -n $env ]] || usage 1
 
+# VM_CPUS / VM_MEMORY given on the command line size the baseline VM as they are
+# (for vllm* it otherwise gets VM_CPUS and VM_MEMORY times the largest N).
+cpus_given="${VM_CPUS:+1}" memory_given="${VM_MEMORY:+1}"
 source ./config.sh
 [[ -f platforms/$platform.sh ]] || die "no platforms/$platform.sh"
 [[ $measure =~ ^[a-z0-9][a-z0-9_-]*$ && $measure != *_ports ]] || die "--m: not a measurement name: '$measure'"
@@ -410,12 +413,14 @@ for i in $n; do
 done
 # Memory of each VM or container, and of the baseline VM that runs all N servers.
 max_n="$(tr ' ' '\n' <<<"$n" | sort -n | tail -n1)"
+TENANT_MEMORY="$VM_MEMORY"
 if [[ $SERVER == vllm ]]; then
-    [[ $VLLM_MEMORY =~ ^([1-9][0-9]*)([MG])$ ]] || die "VLLM_MEMORY needs a unit, such as 8G (got '$VLLM_MEMORY')"
-    TENANT_MEMORY="$VLLM_MEMORY"
+    [[ $VM_MEMORY =~ ^([1-9][0-9]*)([MG])$ ]]
     BASELINE_CPUS=$(( VM_CPUS * max_n )) BASELINE_MEMORY="$(( BASH_REMATCH[1] * max_n ))${BASH_REMATCH[2]}"
+    [[ -z $cpus_given ]] || BASELINE_CPUS="$VM_CPUS"
+    [[ -z $memory_given ]] || BASELINE_MEMORY="$VM_MEMORY"
 else
-    TENANT_MEMORY="$VM_MEMORY" BASELINE_CPUS="$VM_CPUS" BASELINE_MEMORY="$VM_MEMORY"
+    BASELINE_CPUS="$VM_CPUS" BASELINE_MEMORY="$VM_MEMORY"
 fi
 case $env in
     baseline) echo "VM size:     $BASELINE_CPUS vCPUs, $BASELINE_MEMORY RAM for all servers" ;;

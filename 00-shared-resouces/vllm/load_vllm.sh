@@ -77,9 +77,11 @@ print("GPU:", torch.cuda.get_device_name(0))' \
         || die "PyTorch sees no GPU. Check rocm-smi, and that 'id' lists the render group (log in again after the driver install)"
     # No prefix cache: the measurement sends the same prompts on every run, and a
     # cached prompt skips the work TTFT is meant to measure (llama.cpp: --no-cache-prompt).
+    # Text only (--language-model-only), as llama.cpp without an mmproj: the vision
+    # encoder, and the memory vLLM sets aside for it, would not fit in a 4 GB VM.
     HF_HUB_OFFLINE=1 exec "$VENV/bin/vllm" serve "$MODEL" --revision "$MODEL_REV" --host 0.0.0.0 --port "$PORT" \
         --enforce-eager --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$PARALLEL" --disable-prefix-caching \
-        --kv-cache-memory-bytes "$KV_CACHE_BYTES" --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
+        --kv-cache-memory-bytes "$KV_CACHE_BYTES" --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" --language-model-only
 }
 
 case "${1:-}" in
