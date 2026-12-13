@@ -1,8 +1,8 @@
 {
   "collected_at": "2026-12-11T19:05:37+00:00",
   "baseline": {
-    "vcpus": 2,
-    "memory": "4G",
+    "vcpus": 16,
+    "memory": "32G",
     "disk": "60G",
     "gpu": "passthrough 0000:04:00.0 (vfio-pci)",
     "tap": "vgpu-tap1",

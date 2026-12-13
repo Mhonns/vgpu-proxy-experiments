@@ -7,7 +7,7 @@
 #   ./spawn_containers.sh status     list them
 #   ./spawn_containers.sh ports      ports of the running containers, one per line
 #   ./spawn_containers.sh exec I [command]   a shell (or command) in container I
-# Each one gets VM_CPUS and VM_MEMORY (vLLM: VLLM_MEMORY) from ../config.sh, like one VM. Override one start with e.g.
+# Each one gets VM_CPUS and VM_MEMORY from ../config.sh, like one VM. Override one start with e.g.
 #   VM_CPUS=8 ./spawn_containers.sh start 4
 set -euo pipefail
 source "$(dirname "$0")/container.conf"
@@ -44,10 +44,13 @@ start() {
         # --group-add keep-groups: the container keeps your render and video groups,
         # so it can open /dev/kfd and the render node without being root.
         # Only this card's render node is passed in, so ROCm sees one GPU.
+        # The repo's serve script replaces the image's copy, so a change to how it
+        # serves needs no rebuild (the install in the image is still checked by version).
         "$PODMAN" run -d --name "$name" --label "$LABEL" --network host \
             --device /dev/kfd --device "$RENDER" --group-add keep-groups \
             --cpus "$VM_CPUS" --memory "$MEMORY" --memory-swap "$MEMORY" \
             -e PORT="$port" -v "$MEASURE_DIR:/opt/measure:ro" \
+            -v "$ROOT/00-shared-resouces/$SERVE_SCRIPT:/home/ubuntu/${SERVE_SCRIPT##*/}:ro" \
             "$IMAGE" >/dev/null
         echo "container $i: $name on port $port"
     done
