@@ -206,6 +206,9 @@ vgpu-proxy-experiments/
 │   ├── measurement/measure_ttft.py         time to first token, run in the VM
 │   ├── measurement/measure_ttft_ports.py   the same on N ports at once (baseline, N > 1)
 │   ├── measurement/host_measure_ttft.py    time to first token of N servers at once, from the host
+│   ├── measurement/host_measure_ttft_detail.py  how long each block of the TTFT takes, from the host
+│   ├── measurement/ttft_trace.c            the tracer it needs inside each llama-server
+│   ├── visualization/ttft_detail.py        the blocks of the TTFT by environment and N
 │   ├── visualization/latency.py            mean TTFT by N: vgpu-proxy, baseline processes, containers
 │   ├── visualization/fairness.py           how evenly N servers share the GPU, and the worst pairs
 │   └── visualization/dependency.py         storage on the host and per guest, and the total by N
@@ -237,7 +240,7 @@ vgpu-proxy-experiments/
 ├── 04-ava/                        later, NVIDIA
 ├── 05-virtio/                     later, NVIDIA
 └── results/
-    ├── amd-r9700/                 <d-m-yyyy>/: host-spec.json, vm-spec.json, driver-ver.json (init),
+    ├── amd-r9700/                 <d-m-yyyy>/: host-spec.json, driver-ver.json (init), vm-spec.json (each run),
     │                                           <measurement>-<environment>.csv,
     │                                           <measurement>-<environment>-from-host.csv
     │                              <date>-<name>/<environment>/n<N>/rep<R>/ (planned)
@@ -275,7 +278,7 @@ The `time_stamp` column inside the CSV files stays UTC.
 | File | What it records |
 |---|---|
 | `host-spec.json` | Host OS, kernel and boot options, board, CPU, RAM, and each GPU: PCI address, driver now, PCIe link, NUMA node, IOMMU group, and which one the experiment uses |
-| `vm-spec.json` | VM size for the baseline and vgpu-proxy (vCPUs, RAM, disk, image, VRAM quota, ring depths) from `config.sh` and `01-baseline/vm.conf`, and what each running VM reports about itself |
+| `vm-spec.json` | Not written by `init`. Each baseline, vgpu-proxy or container run writes its own section once its servers are up (the last N wins), keeping the other sections: the size it started (vCPUs, RAM, disk, image, VRAM quota, ring depths, server) and what each of its running VMs or containers reports about itself |
 | `driver-ver.json` | Host kernel, `amdgpu` and `vfio-pci` builds, GPU firmware, ROCm and HIP packages, VBIOS, Cloud Hypervisor, the vgpu-proxy commit, the llama.cpp and vLLM versions the setup scripts install, and the driver and software inside each running VM |
 
 Notes:
@@ -301,6 +304,7 @@ saves its rows to `results/amd-r9700/<d-m-yyyy>/<NAME>-baseline.csv` or
 |---|---|---|
 | `ttft` | [measure_ttft.py](00-shared-resouces/measurement/measure_ttft.py) | Time to first token, one request at a time |
 | `vllm-ttft` | [host_measure_vllm_ttft.py](00-shared-resouces/measurement/host_measure_vllm_ttft.py) | The same with vLLM servers and `vllm bench serve`, always from the host ([Measuring with vLLM](#measuring-with-vllm)) |
+| `ttft-detail` | [host_measure_ttft_detail.py](00-shared-resouces/measurement/host_measure_ttft_detail.py) | How long each block of the TTFT takes, llama.cpp only, always from the host ([Measuring where the TTFT goes](#measuring-where-the-ttft-goes)) |
 
 The baseline with N > 1 also needs `measure_<NAME>_ports.py`, which runs the same
 measurement on N servers (ports) at once. For `ttft` that is
@@ -391,8 +395,51 @@ as glidex's) are not limited and can still use the client's CPUs.
   when reporting results. To see its size, compare N = 1 measured from the host
   with N = 1 measured inside the same environment. (`host_measure_ttft.py` and
   `measure_ttft.py` agree: 39.4 and 39.1 ms on the same container, both from the host.)
-- The baseline's servers still share the one VM's `VM_CPUS`, but the client no
+- The baseline's servers still share the one VM's `BASELINE_CPUS`, but the client no
   longer does: from the host, no environment's client uses the VMs' CPUs.
+
+## Measuring where the TTFT goes
+
+```bash
+./run.sh --platform amd-r9700 --m ttft-detail container --n "1 2 4 8"     # or baseline, vgpu-proxy
+uv run 00-shared-resouces/visualization/ttft_detail.py results/amd-r9700/<d-m-yyyy>
+```
+
+This sends the same requests as `ttft` from the host, and splits each TTFT into
+blocks. It works with llama.cpp only; `--measure-from` is ignored. Rows go to
+`ttft-detail-<environment>.csv`, and the chart to `ttft-detail.png` and `.md`.
+
+llama.cpp is not changed or rebuilt. `load_llamacpp.sh` with `TTFT_TRACE=1` compiles
+[ttft_trace.c](00-shared-resouces/measurement/ttft_trace.c) next to the server and
+loads it with `LD_PRELOAD`. It notes the time at the calls between the blocks.
+
+| Column (ms) | From -> to |
+|---|---|
+| `network` | `ttft` minus the server's time: connect, HTTP both ways, the client |
+| `receive` | The request arrives -> the first batch is submitted |
+| `prefill_cpu` | The CPU builds the graph and calls HIP, until sampling starts, without the next two |
+| `checkpoint` | llama.cpp saves its context between the two batches of the prompt |
+| `gpu_wait` | The CPU waits for the GPU |
+| `sample` | Pick the first token |
+| `send` | First token -> its chunk is sent |
+
+These follow each other and add up to `ttft`. Every block but `network` is timed on
+one machine's clock, so the host and VM clocks need not agree. Four more columns
+overlap them: `gpu_total` (GPU time from GPU events), `hip_launch` (time inside the
+launch calls), `launches` and `batches`.
+
+Read them with care:
+
+- The GPU starts while the CPU is still submitting, so `gpu_wait` is only the wait
+  that is left, not the GPU's work. `prefill_cpu` and `gpu_wait` can trade time
+  between requests while the TTFT stays the same: compare their sum, or `gpu_total`.
+- With N > 1, `gpu_total` includes the other tenants' turns on the GPU. N = 1 is the
+  GPU's work alone.
+- The logits are copied back before the wait ends, so that copy is in `gpu_wait`.
+- For vgpu-proxy, the shim, ring and daemon are not separate: they are spread over
+  `prefill_cpu`, `hip_launch` and `gpu_wait`. Compare with the container at N = 1.
+- Tracing has a small cost: about 0.4% of the mean TTFT in a container. Use `ttft` for
+  the TTFT itself, and this for its parts.
 
 ## Measuring with vLLM
 
@@ -411,7 +458,7 @@ steps, ports and result folder are the same as with `ttft`. The client is
 |---|---|
 | Servers | `load_vllm.sh`: vLLM 0.34.0 for ROCm, `Qwen/Qwen3.5-0.8B` at a pinned revision, `--enforce-eager`, 1 GiB of KV cache, 4 requests at a time, no prefix cache, text only (`--language-model-only`). `version` must match the pins in every VM and container, and is written to `vllm-build.txt` |
 | Client | [host_measure_vllm_ttft.py](00-shared-resouces/measurement/host_measure_vllm_ttft.py) on `CLIENT_CPUS`: one `vllm bench serve` per server (random prompts of `INPUT_TOKENS`, `OUTPUT_TOKENS` out, one request at a time, `--seed`), all started together after a warm-up. It runs from `VLLM_CLIENT_VENV` (default `~/vllm-venv`), which the first run installs (20 GB), with no GPU visible |
-| baseline | One VM runs all N servers, so it gets `VM_CPUS` and `VM_MEMORY` times the largest N (8 servers: 16 vCPUs, 32 GB). `VM_CPUS` / `VM_MEMORY` given on the command line are used as they are |
+| baseline | One VM runs all N servers, with `BASELINE_CPUS` and `BASELINE_MEMORY` (16 vCPUs, 32 GB), as for llama.cpp |
 | vgpu-proxy | Each VM gets `VM_CPUS` and `VM_MEMORY`, like for llama.cpp. vLLM is installed only in VM 1, whose disk then becomes `images/base.raw` (`vm.sh template`); VMs 2 and up are recreated as copy-on-write overlays of it. **A VM made before that has its disk deleted** (it held only llama.cpp) |
 | container | A second image, `localhost/vgpu-exp-vllm:0.34.0` ([Containerfile.vllm](02-container-env/Containerfile.vllm), about 20 GB), each container with `VM_CPUS` and `VM_MEMORY`. `SERVER=vllm ./02-container-env/build_image.sh` builds it by hand |
 
@@ -451,8 +498,8 @@ With N > 1, the one passthrough VM runs N llama.cpp servers (ports 8000 to
 baseline's version of N vgpu-proxy VMs: it shows how much TTFT grows just from
 sharing the GPU, so the difference to vgpu-proxy at the same N is what
 vgpu-proxy itself adds. All N servers and their clients share the one VM's
-`VM_CPUS`, while each vgpu-proxy VM has its own; give the baseline VM more
-vCPUs for large N if the CPU becomes the limit.
+`BASELINE_CPUS` (16) and `BASELINE_MEMORY` (32G), while each vgpu-proxy VM has
+its own `VM_CPUS` and `VM_MEMORY` (2, 4G): at N=8 that is the same total.
 
 | Step | What it does |
 |---|---|
@@ -541,9 +588,9 @@ see that both CSVs come from the same build and model. A VM installed from
 other pins (for example a vgpu-proxy VM from before a pin change) is rebuilt
 the next time `install` runs.
 
-The VM size, VRAM quota and versions are not in the CSV; record them with
-`./run.sh --platform amd-r9700 init`, which writes `vm-spec.json` and the
-others to the same date folder.
+The VM size and VRAM quota are not in the CSV; each run writes them to
+`vm-spec.json` in the same date folder. Record the host and versions with
+`./run.sh --platform amd-r9700 init` (`host-spec.json`, `driver-ver.json`).
 
 Notes:
 
@@ -746,8 +793,8 @@ Output is prefixed with the host's name. `--help` lists every option.
 
 | Setting | Default | Where | Takes effect |
 |---|---|---|---|
-| `VM_CPUS` | `4` | `config.sh` | Next start |
-| `VM_MEMORY` | `8G` | `config.sh` | Next start |
+| `BASELINE_CPUS` | `16` | `config.sh` | Next start (every `run.sh` baseline run) |
+| `BASELINE_MEMORY` | `32G` | `config.sh` | Next start (every `run.sh` baseline run) |
 | `DISK_SIZE` | `60G` | `01-baseline/vm.conf` | Only when the VM is created |
 
 Edit the file to change the default, or set the value for one start of the
@@ -756,7 +803,7 @@ baseline VM:
 ```bash
 cd 01-baseline
 ./power_vm.sh stop
-VM_CPUS=8 VM_MEMORY=16G ./power_vm.sh start
+BASELINE_CPUS=8 BASELINE_MEMORY=16G ./power_vm.sh start
 ./ssh_vm.sh "nproc; free -h"       # check the new size
 ```
 
@@ -802,10 +849,11 @@ workload on NVIDIA yet, because its guests cannot launch CUDA kernels.
 - The user running the VM needs access to the card's `/dev/vfio/<group>`.
 - VFIO locks all of the VM's RAM. The locked-memory limit (`ulimit -l`) is
   currently 8 MiB and must be raised above the VM's size.
-- New VMs download Ubuntu packages from the host's mirror (from
-  `/etc/apt/sources.list.d/ubuntu.sources`), because `archive.ubuntu.com` can be
-  very slow from here. Set `APT_MIRROR=` for Ubuntu's default, or
-  `APT_MIRROR=<url>` for another mirror, when the VM is created.
+- The VMs and the container images download Ubuntu packages from
+  `http://mirror1.ku.ac.th/ubuntu/` (`APT_MIRROR` in `01-baseline/vm.conf` and
+  `02-container-env/container.conf`), because `archive.ubuntu.com` can be very
+  slow from here. Set `APT_MIRROR=` for Ubuntu's default, or `APT_MIRROR=<url>`
+  for another mirror. `run.sh` also switches existing vgpu-proxy VMs to it.
 - The guest needs the `amdgpu` kernel driver and firmware, and must **not** have
   the vgpu-proxy shim or its environment variables.
 

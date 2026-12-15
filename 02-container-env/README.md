@@ -112,7 +112,8 @@ podman run --rm --device /dev/kfd --device /dev/dri/renderD128 --group-add keep-
 - [x] Install podman and build the image
 - [x] Check that one container sees exactly one GPU and serves on it
 - [x] `run.sh --platform amd-r9700 container --n ...`, writing to `ttft-container.csv`
-- [x] `init`: records the container size and image (`vm-spec.json`), the podman
-      and OCI runtime versions and image id (`driver-ver.json`), and ROCm and
+- [x] The container run records the container size and image, and what each
+      running container reports (`vm-spec.json`); `init` records the podman and
+      OCI runtime versions and image id (`driver-ver.json`), and ROCm and
       llama.cpp inside each running container
 - [ ] `env.sh` and the E4 tests in `isolation/`
