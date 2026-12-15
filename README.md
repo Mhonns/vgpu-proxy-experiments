@@ -441,6 +441,14 @@ Read them with care:
 - Tracing has a small cost: about 0.4% of the mean TTFT in a container. Use `ttft` for
   the TTFT itself, and this for its parts.
 
+### Proof: why the checkpoint is faster on vgpu-proxy
+
+`./proof-run.sh` runs llama.cpp in the baseline VM (it must be up, with llama.cpp built)
+and changes only how the context checkpoint is copied to the CPU: `pageable` (llama.cpp as
+it is), `same-stream`, `pinned-each` (like the vgpu-proxy daemon) and `pinned-once`. It
+writes `proof.csv` (means) and `raw.csv` (every request) to
+`results/<platform>/<dd-mm-yyyy>-<x>-proof/`. Settings are at the top of the script.
+
 ## Measuring with vLLM
 
 ```bash
