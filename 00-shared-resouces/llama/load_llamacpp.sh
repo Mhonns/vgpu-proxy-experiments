@@ -5,6 +5,8 @@
 #   ./load_llamacpp.sh install    install only
 #   ./load_llamacpp.sh version    the build and model in use, and whether they match the pins
 # Override from the environment, e.g. PORT=8001 ./load_llamacpp.sh
+# TTFT_TRACE=1 also times the blocks of each request (run.sh --m ttft-detail): it needs
+# ttft_trace.c in the same folder, and writes ~/ttft-trace-PORT.tsv.
 set -euo pipefail
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -46,7 +48,14 @@ install() {
     rm -rf "$DIR/build/tools/ui/dist"
     HIPCXX=/usr/lib/llvm-21/bin/clang++ cmake -S "$DIR" -B "$DIR/build" \
         -DGGML_HIP=ON -DGPU_TARGETS="$GPU_ARCH" -DCMAKE_BUILD_TYPE=Release -DLLAMA_USE_PREBUILT_UI=OFF
-    cmake --build "$DIR/build" --target llama-server -j"$(nproc)"   # about 10 min on 4 vCPUs
+    # One compile job per vCPU, but at most one per 2 GB of free RAM: some files take
+    # well over 1 GB to compile, and too many at once get killed (cc1plus: Killed).
+    local jobs mem_jobs
+    jobs="$(nproc)" mem_jobs=$(( $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo) / 2097152 ))
+    (( mem_jobs >= 1 )) || mem_jobs=1
+    (( jobs <= mem_jobs )) || jobs=$mem_jobs
+    echo "building with $jobs jobs"
+    cmake --build "$DIR/build" --target llama-server -j"$jobs"   # about 10 min on 4 vCPUs
     mkdir -p "$DIR/models"
     [[ -f $MODEL ]] || {
         curl -fL# -o "$MODEL.part" "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/$MODEL_FILE"
@@ -76,7 +85,16 @@ serve() {
         || die "llama.cpp sees no GPU. Check rocm-smi, and that 'id' lists the render group (log in again after the driver install)"
     # No prompt cache: measure_ttft.py sends the same prompts on every run, and a
     # cached prompt skips the work TTFT is meant to measure.
-    exec "$BIN" -m "$MODEL" --alias "${MODEL_FILE%.gguf}" --host 0.0.0.0 --port "$PORT" \
+    local trace=()
+    if [[ ${TTFT_TRACE:-0} == 1 ]]; then
+        local src; src="$(cd "$(dirname "$0")" && pwd)/ttft_trace.c"
+        [[ -f $src ]] || die "TTFT_TRACE=1 needs $src"
+        # Its own file for each port: several servers may start at the same time.
+        gcc -O2 -Wall -shared -fPIC -o "$HOME/ttft_trace-$PORT.so" "$src" -ldl
+        rm -f "$HOME/ttft-trace-$PORT.tsv"
+        trace=(env LD_PRELOAD="$HOME/ttft_trace-$PORT.so" TTFT_TRACE_FILE="$HOME/ttft-trace-$PORT.tsv")
+    fi
+    exec "${trace[@]}" "$BIN" -m "$MODEL" --alias "${MODEL_FILE%.gguf}" --host 0.0.0.0 --port "$PORT" \
         -ngl 99 -np "$PARALLEL" -c $(( CTX * PARALLEL )) --no-cache-prompt --cache-ram 0
 }
 

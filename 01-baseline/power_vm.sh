@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start or stop the passthrough VM. The first start creates it.
 #   ./power_vm.sh start | stop
-#   VM_CPUS=8 VM_MEMORY=16G ./power_vm.sh start    another size, for this start only
+#   BASELINE_CPUS=8 BASELINE_MEMORY=16G ./power_vm.sh start    another size, for this start only
 set -euo pipefail
 source "$(dirname "$0")/vm.conf"
 
@@ -63,8 +63,8 @@ prepare_gpu() {
 }
 
 start() {
-    [[ $VM_CPUS =~ ^[1-9][0-9]*$ ]] || die "VM_CPUS must be a number of vCPUs (got '$VM_CPUS')"
-    [[ $VM_MEMORY =~ ^[1-9][0-9]*[MG]$ ]] || die "VM_MEMORY needs a unit, such as 32G or 4096M (got '$VM_MEMORY'; a bare number is bytes)"
+    [[ $VM_CPUS =~ ^[1-9][0-9]*$ ]] || die "BASELINE_CPUS must be a number of vCPUs (got '$VM_CPUS')"
+    [[ $VM_MEMORY =~ ^[1-9][0-9]*[MG]$ ]] || die "BASELINE_MEMORY needs a unit, such as 32G or 4096M (got '$VM_MEMORY'; a bare number is bytes)"
     ! running || die "already running"
     [[ -n $HOST_IP ]] || die "$TAP does not exist or has no address"
     [[ $(cat "/sys/class/net/$TAP/carrier" 2>/dev/null) != 1 ]] || die "$TAP is in use by another VM; stop it first"

@@ -51,6 +51,7 @@ start() {
             --cpus "$VM_CPUS" --memory "$MEMORY" --memory-swap "$MEMORY" \
             -e PORT="$port" -v "$MEASURE_DIR:/opt/measure:ro" \
             -v "$ROOT/00-shared-resouces/$SERVE_SCRIPT:/home/ubuntu/${SERVE_SCRIPT##*/}:ro" \
+            -e TTFT_TRACE="${TTFT_TRACE:-0}" -v "$MEASURE_DIR/ttft_trace.c:/home/ubuntu/ttft_trace.c:ro" \
             "$IMAGE" >/dev/null
         echo "container $i: $name on port $port"
     done

@@ -25,11 +25,13 @@ VM_MEMORY="${VM_MEMORY:-4G}"                 # proposed
 VRAM_QUOTA_GIB="${VRAM_QUOTA_GIB:-4}"        # vgpu-proxy only
 VRAM_WAIT_SECS="${VRAM_WAIT_SECS:-60}"       # vgpu-proxy only; then "does not fit"
 
+# The baseline VM: one VM that runs all N servers, every run and every --m
+BASELINE_CPUS="${BASELINE_CPUS:-16}"
+BASELINE_MEMORY="${BASELINE_MEMORY:-32G}"
+
 # vLLM (run.sh --m vllm-ttft). One vLLM server needs about 3.5 GB of RAM and 3.5 GiB
 # of VRAM (KV_CACHE_BYTES of KV cache, 4 requests at a time), so it fits one VM's size
-# above. The baseline VM, which runs all N servers, gets VM_CPUS and VM_MEMORY times
-# the largest N, unless VM_CPUS / VM_MEMORY are given on run.sh's command line (then
-# it gets them as they are).
+# above.
 # The vLLM install on the host that runs "vllm bench serve" (run.sh installs it if missing).
 VLLM_CLIENT_VENV="${VLLM_CLIENT_VENV:-$HOME/vllm-venv}"
 

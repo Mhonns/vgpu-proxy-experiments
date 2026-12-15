@@ -9,6 +9,7 @@
 #   ./run.sh --platform amd-r9700 vgpu-proxy --n "1 2 4 8" --dry-run
 #   ./run.sh --platform amd-r9700 --measure-from host baseline --n "1 2 4 8"
 #   ./run.sh --platform amd-r9700 --m vllm-ttft vgpu-proxy --n "1 2 4 8"
+#   ./run.sh --platform amd-r9700 --m ttft-detail container --n "1 2 4 8"
 #
 # --m NAME: the measurement. It is the tool
 # 00-shared-resouces/measurement/measure_<NAME>.py (default: ttft), or
@@ -17,6 +18,8 @@
 # VM and container, from 00-shared-resouces/vllm/load_vllm.sh, and measures with
 # "vllm bench serve" on the host, always (--measure-from is ignored). See
 # "Measuring with vLLM" in README.md.
+# ttft-detail times each block of the TTFT (llama.cpp only, always from the host);
+# see "Measuring where the TTFT goes" in README.md.
 #
 # --measure-from vm|host: where the measurement runs (default: vm).
 #   vm:   inside each VM or container, against its own servers.
@@ -27,7 +30,7 @@
 #         Servers: baseline <VM IP>:8000..; vgpu-proxy <VM i IP>:8000;
 #         container 127.0.0.1:8000.. (host network).
 #
-# init writes host-spec.json, vm-spec.json and driver-ver.json to
+# init writes host-spec.json and driver-ver.json to
 # results/<platform>/<d-m-yyyy>/, or to --dir DIR. It does not replace files
 # that already have content unless you add --force.
 #
@@ -53,7 +56,7 @@
 # results/<platform>/<d-m-yyyy>/<NAME>-container.csv (n_vms and vm: containers).
 #
 # CSV columns: the tool's own (ttft: tries, ttft in ms, time_stamp in UTC; vllm-ttft
-# also tpot, itl, e2el, input_tokens, output_tokens), then n_vms and vm (baseline:
+# also tpot, itl, e2el, input_tokens, output_tokens; ttft-detail: the blocks), then n_vms and vm (baseline:
 # the number of servers, and which server). Later runs on the same day add rows to the same file. The
 # summary (ttft: mean, p50, p95, p99) is printed only.
 set -euo pipefail
@@ -79,9 +82,10 @@ while (( $# )); do
 done
 [[ -n $platform && -n $env ]] || usage 1
 
-# VM_CPUS / VM_MEMORY given on the command line size the baseline VM as they are
-# (for vllm* it otherwise gets VM_CPUS and VM_MEMORY times the largest N).
-cpus_given="${VM_CPUS:+1}" memory_given="${VM_MEMORY:+1}"
+# A misspelled size would be ignored without a word, and the VM get the default.
+for v in VM_RAM VM_MEM VM_CPU MEMORY CPUS BASELINE_RAM BASELINE_MEM BASELINE_CPU; do
+    [[ -z ${!v+x} ]] || { echo "error: $v is not a setting; use VM_CPUS / VM_MEMORY (each vgpu-proxy VM and container) or BASELINE_CPUS / BASELINE_MEMORY (the baseline VM)" >&2; exit 1; }
+done
 source ./config.sh
 [[ -f platforms/$platform.sh ]] || die "no platforms/$platform.sh"
 [[ $measure =~ ^[a-z0-9][a-z0-9_-]*$ && $measure != *_ports ]] || die "--m: not a measurement name: '$measure'"
@@ -93,6 +97,12 @@ HOST_TOOL="${TOOL%/*}/host_${TOOL##*/}"
 available() { ls 00-shared-resouces/measurement/ | sed -n "s/^$1\(.*\)\.py\$/\1/p" | grep -v '_ports$' | tr _ - | xargs; }
 # vLLM is always measured with vllm bench on the host, so --measure-from does not apply.
 [[ $measure != vllm* ]] || measure_from=host
+# ttft-detail: the client on the host, and a tracer inside each llama-server
+# (load_llamacpp.sh with TTFT_TRACE=1; exported for spawn_containers.sh).
+TTFT_TRACE=0
+[[ $measure != ttft-detail ]] || { measure_from=host TTFT_TRACE=1; }
+export TTFT_TRACE
+TRACE_CMDS=()                     # ttft-detail: how to read each server's trace, in the order of the targets
 case $measure_from in
     vm) SUFFIX=""
         [[ -f $TOOL ]] || die "no measurement '$measure' in the VMs (no $TOOL). Available: $(available measure_); from the host: $(available host_measure_)" ;;
@@ -108,7 +118,9 @@ if [[ $measure == vllm* ]]; then
 else
     SERVER=llama SERVE_SCRIPT=llama/load_llamacpp.sh SERVER_PROC=llama-server START_SECS=300
 fi
+[[ $measure != ttft-detail ]] || SUFFIX=""        # always from the host, as vllm-ttft
 SERVE_NAME="${SERVE_SCRIPT##*/}"
+TRACE_SRC="$ROOT/00-shared-resouces/measurement/ttft_trace.c"
 source "platforms/$platform.sh"
 [[ $VM_CPUS =~ ^[1-9][0-9]*$ ]] || die "VM_CPUS must be a number of vCPUs (got '$VM_CPUS')"
 [[ $VM_MEMORY =~ ^[1-9][0-9]*[MG]$ ]] || die "VM_MEMORY needs a unit, such as 32G or 4096M (got '$VM_MEMORY'; a bare number is bytes)"
@@ -134,7 +146,7 @@ today() { TZ="$RESULTS_TZ" date +%-d-%-m-%Y; }
 record_build() { echo "$(date -u +%FT%TZ) $1 n_vms=$2 vm=$3 measured_from=$measure_from $4" >> "$out_dir/$SERVER-build.txt"; }
 measure_args() {
     case $measure in
-        ttft|vllm-ttft) echo --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" --seed "$SEED" ;;
+        ttft|ttft-detail|vllm-ttft) echo --input-tokens "$INPUT_TOKENS" --output-tokens "$OUTPUT_TOKENS" --seed "$SEED" ;;
     esac
 }
 
@@ -272,9 +284,10 @@ ctr_var() { PLATFORM="$platform" bash -c "source '$ROOT/02-container-env/contain
 
 # Ask each running VM about itself. A VM that does not answer (no ssh key, still
 # booting) is listed as unreachable instead.
-collect_guests() {  # $1: prefix, $2: "vm" for vm-spec fields or "driver" for driver fields
+collect_guests() {  # $1: prefix, $2: "vm" for vm-spec fields or "driver" for driver fields, $3: only names matching this regex
     local name cmd out
     while read -r name cmd; do
+        [[ -z ${3:-} || $name =~ $3 ]] || continue
         if out="$(timeout 30 $cmd "$GUEST_SCRIPT" </dev/null 2>/dev/null)" && [[ -n $out ]]; then
             # A container sees the host's /sys: its amdgpu and VBIOS are the host's, maybe of the other card.
             [[ $cmd != *" exec "* ]] || out="$(grep -vE '^driver/(amdgpu_loaded|vbios)' <<<"$out")"
@@ -289,33 +302,67 @@ collect_guests() {  # $1: prefix, $2: "vm" for vm-spec fields or "driver" for dr
     done < <(running_vms)
 }
 
-collect_vm() {
-    kv collected_at "$(date -Iseconds)"
-    # What the scripts start, from config.sh and 01-baseline/vm.conf.
-    PLATFORM="$platform" bash -c '
-        source 01-baseline/vm.conf
-        printf "baseline/vcpus\t#%s\nbaseline/memory\t%s\nbaseline/disk\t%s\n" "$VM_CPUS" "$VM_MEMORY" "$DISK_SIZE"
-        printf "baseline/gpu\tpassthrough %s (vfio-pci)\n" "$GPU"
-        printf "baseline/tap\t%s\nbaseline/image\t%s\nbaseline/firmware\t%s\n" "$TAP" "$IMAGE_URL" "$FIRMWARE_URL"
-        [[ -n $APT_MIRROR ]] && printf "baseline/apt_mirror\t%s\n" "$APT_MIRROR"
-        true'
-    local vm_sh="03-vgpu-proxy/vgpu-proxy/vm/vm.sh"
-    num vgpu_proxy/vcpus "$VM_CPUS"
-    kv vgpu_proxy/memory "$VM_MEMORY"
-    kv vgpu_proxy/disk "$(sed -nE 's/^DISK_SIZE="\$\{VGPU_DISK_SIZE:-([^}]*)\}".*/\1/p' "$vm_sh" 2>/dev/null)"
-    kv vgpu_proxy/gpu "shared $GPU_PCI ($HOST_DRIVER on the host)"
-    num vgpu_proxy/vram_quota_gib "$VRAM_QUOTA_GIB"
-    num vgpu_proxy/vram_wait_secs "$VRAM_WAIT_SECS"
-    num vgpu_proxy/ring_depth "$RING_DEPTH"
-    num vgpu_proxy/resp_depth "$RESP_DEPTH"
-    num container/cpus "$VM_CPUS"
-    kv container/memory "$VM_MEMORY"
-    kv container/image "$(ctr_var IMAGE)"
-    kv container/gpu "shared $GPU_PCI ($HOST_DRIVER on the host): /dev/kfd + $(PLATFORM="$platform" bash -c "source '$ROOT/02-container-env/container.conf' && render_node" 2>/dev/null)"
-    kv container/vram_quota "none"
-    kv container/network "host, ports from $(ctr_var BASE_PORT)"
-    # What is running now, as seen from inside each VM and container.
-    collect_guests running vm
+# vm-spec.json: one section per environment, written by that environment's run
+# once its servers are up (the last N run wins): what the scripts start, then what
+# each running VM or container reports about itself.
+collect_vm() {  # $1: baseline, vgpu-proxy or container
+    case $1 in
+    baseline)
+        kv baseline/collected_at "$(date -Iseconds)"
+        PLATFORM="$platform" BASELINE_CPUS="$BASELINE_CPUS" BASELINE_MEMORY="$BASELINE_MEMORY" bash -c '
+            source 01-baseline/vm.conf
+            printf "baseline/vcpus\t#%s\nbaseline/memory\t%s\nbaseline/disk\t%s\n" "$VM_CPUS" "$VM_MEMORY" "$DISK_SIZE"
+            printf "baseline/gpu\tpassthrough %s (vfio-pci)\n" "$GPU"
+            printf "baseline/tap\t%s\nbaseline/image\t%s\nbaseline/firmware\t%s\n" "$TAP" "$IMAGE_URL" "$FIRMWARE_URL"
+            [[ -n $APT_MIRROR ]] && printf "baseline/apt_mirror\t%s\n" "$APT_MIRROR"
+            true'
+        kv baseline/server "$SERVER"
+        collect_guests baseline/running vm '^baseline$' ;;
+    vgpu-proxy)
+        local vm_sh="03-vgpu-proxy/vgpu-proxy/vm/vm.sh"
+        kv vgpu_proxy/collected_at "$(date -Iseconds)"
+        num vgpu_proxy/vcpus "$VM_CPUS"
+        kv vgpu_proxy/memory "$TENANT_MEMORY"
+        kv vgpu_proxy/disk "$(sed -nE 's/^DISK_SIZE="\$\{VGPU_DISK_SIZE:-([^}]*)\}".*/\1/p' "$vm_sh" 2>/dev/null)"
+        kv vgpu_proxy/gpu "shared $GPU_PCI ($HOST_DRIVER on the host)"
+        num vgpu_proxy/vram_quota_gib "$VRAM_QUOTA_GIB"
+        num vgpu_proxy/vram_wait_secs "$VRAM_WAIT_SECS"
+        num vgpu_proxy/ring_depth "$RING_DEPTH"
+        num vgpu_proxy/resp_depth "$RESP_DEPTH"
+        kv vgpu_proxy/apt_mirror "$(vm_var APT_MIRROR)"
+        kv vgpu_proxy/server "$SERVER"
+        collect_guests vgpu_proxy/running vm '^vgpu-proxy-vm' ;;
+    container)
+        kv container/collected_at "$(date -Iseconds)"
+        num container/cpus "$VM_CPUS"
+        kv container/memory "$TENANT_MEMORY"
+        kv container/image "$(SERVER="$SERVER" ctr_var IMAGE)"
+        kv container/gpu "shared $GPU_PCI ($HOST_DRIVER on the host): /dev/kfd + $(PLATFORM="$platform" bash -c "source '$ROOT/02-container-env/container.conf' && render_node" 2>/dev/null)"
+        kv container/vram_quota "none"
+        kv container/network "host, ports from $(ctr_var BASE_PORT)"
+        kv container/server "$SERVER"
+        collect_guests container/running vm "^$(ctr_var NAME_PREFIX)-" ;;
+    esac
+}
+
+# Replaces this environment's section of <dir>/vm-spec.json, keeping the others.
+record_vm_spec() {  # $1: environment, $2: results folder
+    local f="$2/vm-spec.json" new
+    new="$(collect_vm "$1" | to_json)"
+    python3 -c '
+import json, sys
+f, new = sys.argv[1], json.loads(sys.argv[2])
+try:
+    old = json.load(open(f))
+except (OSError, ValueError):
+    old = {}
+old.update(new)
+with open(f, "w") as out:
+    json.dump(old, out, indent=2)
+    out.write("\n")' "$f" "$new"
+    echo "$1 spec written to $f"
+    ! grep -q '"reachable": false' <<<"$new" \
+        || echo "note: some of them did not answer (no ssh key, or still booting); their own specs are missing"
 }
 
 collect_driver() {
@@ -359,17 +406,14 @@ init() {
     mkdir -p "$dir"
     local f
     if (( ! force )); then
-        for f in host-spec.json vm-spec.json driver-ver.json; do
+        for f in host-spec.json driver-ver.json; do
             [[ -s $dir/$f ]] && die "$dir/$f already has content; add --force to replace it"
         done
     fi
     echo "writing to $dir/"
     collect_host | to_json > "$dir/host-spec.json" && echo "  host-spec.json"
-    collect_vm | to_json > "$dir/vm-spec.json" && echo "  vm-spec.json"
     collect_driver | to_json > "$dir/driver-ver.json" && echo "  driver-ver.json"
-    grep -q '"reachable": false' "$dir/vm-spec.json" \
-        && echo "note: some running VMs did not answer over ssh (no key, or still booting); their own specs are missing"
-    true
+    echo "vm-spec.json is written by each baseline, vgpu-proxy and container run"
 }
 
 if [[ $env == init ]]; then init; exit 0; fi
@@ -414,14 +458,8 @@ done
 # Memory of each VM or container, and of the baseline VM that runs all N servers.
 max_n="$(tr ' ' '\n' <<<"$n" | sort -n | tail -n1)"
 TENANT_MEMORY="$VM_MEMORY"
-if [[ $SERVER == vllm ]]; then
-    [[ $VM_MEMORY =~ ^([1-9][0-9]*)([MG])$ ]]
-    BASELINE_CPUS=$(( VM_CPUS * max_n )) BASELINE_MEMORY="$(( BASH_REMATCH[1] * max_n ))${BASH_REMATCH[2]}"
-    [[ -z $cpus_given ]] || BASELINE_CPUS="$VM_CPUS"
-    [[ -z $memory_given ]] || BASELINE_MEMORY="$VM_MEMORY"
-else
-    BASELINE_CPUS="$VM_CPUS" BASELINE_MEMORY="$VM_MEMORY"
-fi
+[[ $BASELINE_CPUS =~ ^[1-9][0-9]*$ ]] || die "BASELINE_CPUS must be a number of vCPUs (got '$BASELINE_CPUS')"
+[[ $BASELINE_MEMORY =~ ^[1-9][0-9]*[MG]$ ]] || die "BASELINE_MEMORY needs a unit, such as 32G (got '$BASELINE_MEMORY')"
 case $env in
     baseline) echo "VM size:     $BASELINE_CPUS vCPUs, $BASELINE_MEMORY RAM for all servers" ;;
     *) echo "size:        $VM_CPUS CPUs, $TENANT_MEMORY RAM for each" ;;
@@ -490,7 +528,7 @@ start_servers() {
     pat="$(server_pattern)"
     vm_ssh "pkill -f '$pat'; for _ in \$(seq 30); do pgrep -f '$pat' >/dev/null || exit 0; sleep 1; done; pkill -9 -f '$pat'; sleep 1" || true
     for (( port = 8000; port < 8000 + N; port++ )); do
-        vm_ssh "PORT=$port setsid nohup bash $SERVE_NAME > $SERVER_PROC-$port.log 2>&1 < /dev/null & echo \$! > $SERVER_PROC-$port.pid"
+        vm_ssh "PORT=$port TTFT_TRACE=$TTFT_TRACE setsid nohup bash $SERVE_NAME > $SERVER_PROC-$port.log 2>&1 < /dev/null & echo \$! > $SERVER_PROC-$port.pid"
     done
     end=$(( SECONDS + START_SECS ))
     for (( port = 8000; port < 8000 + N; port++ )); do
@@ -520,7 +558,7 @@ run_baseline() {
     clean_baseline
 
     step "2/6 start the baseline VM ($BASELINE_CPUS vCPUs, $BASELINE_MEMORY RAM)"
-    VM_CPUS="$BASELINE_CPUS" VM_MEMORY="$BASELINE_MEMORY" "$B/power_vm.sh" start
+    BASELINE_CPUS="$BASELINE_CPUS" BASELINE_MEMORY="$BASELINE_MEMORY" "$B/power_vm.sh" start
     # First boot: cloud-init installs the GPU firmware, then reboots once. That
     # boot can be over before ssh first answers, so count boots in the journal.
     echo "waiting for the VM to boot, install the GPU firmware and reboot..."
@@ -547,6 +585,7 @@ run_baseline() {
     step "4/6 install $SERVER (the first install takes about 10 min)"
     copy_in "$U/$SERVE_SCRIPT" "$SERVE_NAME"
     vm_ssh bash "$SERVE_NAME" install
+    (( ! TTFT_TRACE )) || copy_in "$TRACE_SRC" "${TRACE_SRC##*/}"
     build="$(vm_ssh bash "$SERVE_NAME" version)" || die "the VM does not have the pinned $SERVER and model (see above)"
     echo "$build"
     if [[ $measure_from == vm ]]; then
@@ -559,11 +598,15 @@ run_baseline() {
         step "N=$N 5/6 start $N $SERVER server(s) on ports 8000-$(( 8000 + N - 1 )), all on the one GPU"
         start_servers "$N"
         record_build baseline "$N" "1-$N" "$build"
+        record_vm_spec baseline "$out_dir"
 
         if [[ $measure_from == host ]]; then
             step "N=$N 6/6 measure from the host: $measure, on all $N server(s) at the same time"
-            targets=()
-            for (( t = 8000; t < 8000 + N; t++ )); do targets+=("$GUEST_IP:$t"); done
+            targets=() TRACE_CMDS=()
+            for (( t = 8000; t < 8000 + N; t++ )); do
+                targets+=("$GUEST_IP:$t")
+                TRACE_CMDS+=("ssh -o BatchMode=yes -o ConnectTimeout=10 -o UserKnownHostsFile=$(printf %q "$VM_DIR/known_hosts") ubuntu@$GUEST_IP cat ttft-trace-$t.tsv")
+            done
             host_measure "$N" "$out" servers "${targets[@]}"
             continue
         fi
@@ -613,13 +656,16 @@ stop_baseline() {
     else sudo env PLATFORM="$platform" "$B/power_vm.sh" stop; fi
 }
 
-# Runs in each VM before llama.cpp: wait for cloud-init, and use the host's Ubuntu
-# mirror (archive.ubuntu.com can be very slow from here).
+# Runs in each VM before the server's install: wait for cloud-init, and use APT_MIRROR
+# (01-baseline/vm.conf) for Ubuntu's packages, replacing whatever mirror the VM had
+# (archive.ubuntu.com, or an older mirror on a disk made before). Security updates
+# stay on security.ubuntu.com.
 PREP_SCRIPT='
 set -e
 cloud-init status --wait >/dev/null 2>&1 || true
-if [ -n "$APT_MIRROR" ] && grep -q "archive.ubuntu.com" /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null; then
-    sudo sed -i "s|http://archive.ubuntu.com/ubuntu/\?|$APT_MIRROR|" /etc/apt/sources.list.d/ubuntu.sources
+f=/etc/apt/sources.list.d/ubuntu.sources
+if [ -n "$APT_MIRROR" ] && [ -f "$f" ] && grep -v security.ubuntu.com "$f" | grep "^URIs:" | grep -qv "URIs: $APT_MIRROR\$"; then
+    sudo sed -i "/security.ubuntu.com/! s|^URIs: .*|URIs: $APT_MIRROR|" "$f"
     echo "apt mirror: $APT_MIRROR"
 fi
 '
@@ -681,7 +727,14 @@ run_vgpu() {
         step "N=$N 3/4 install $SERVER where it is missing, then start the servers (a new VM takes about 10 min)"
         on_all -e APT_MIRROR="$mirror" "$prep"
         on_all "$U/$SERVE_SCRIPT" install
-        on_all --detach --wait-port 8000 --wait-secs "$START_SECS" "$U/$SERVE_SCRIPT"
+        TRACE_CMDS=()
+        if (( TTFT_TRACE )); then
+            for ip in $ips; do
+                v_ssh "$ip" "cat > ${TRACE_SRC##*/}" < "$TRACE_SRC"
+                TRACE_CMDS+=("ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR ubuntu@$ip cat ttft-trace-8000.tsv")
+            done
+        fi
+        on_all -e TTFT_TRACE="$TTFT_TRACE" --detach --wait-port 8000 --wait-secs "$START_SECS" "$U/$SERVE_SCRIPT"
         i=0
         for ip in $ips; do                        # run_on_hosts.sh left the script in each home folder
             i=$(( i + 1 ))
@@ -690,6 +743,7 @@ run_vgpu() {
             echo "VM $i: $build"
             record_build vgpu-proxy "$N" "$i" "$build"
         done
+        record_vm_spec vgpu-proxy "$out_dir"
 
         if [[ $measure_from == host ]]; then
             step "N=$N 4/4 measure from the host: $measure, on all $N VMs at the same time"
@@ -763,13 +817,17 @@ run_container() {
 
         step "N=$N 2/3 start $N containers sharing GPU $GPU_PCI ($VM_CPUS CPUs, $TENANT_MEMORY RAM each)"
         SERVER="$SERVER" "$C/spawn_containers.sh" start "$N"
+        TRACE_CMDS=()
         for (( i = 1; i <= N; i++ )); do
             name="$(PLATFORM="$platform" bash -c "source '$C/container.conf' && name_of $i")"
+            port="$(PLATFORM="$platform" bash -c "source '$C/container.conf' && port_of $i")"
+            TRACE_CMDS+=("$podman exec $name cat /home/ubuntu/ttft-trace-$port.tsv")
             build="$("$podman" exec "$name" bash "$SERVE_NAME" version)" \
                 || die "container $i does not serve the pinned $SERVER and model (see above); rebuild: SERVER=$SERVER ./02-container-env/build_image.sh --force"
             echo "container $i: $build"
             record_build container "$N" "$i" "$build"
         done
+        record_vm_spec container "$out_dir"
 
         if [[ $measure_from == host ]]; then
             step "N=$N 3/3 measure from the host: $measure, on all $N containers at the same time"
@@ -847,6 +905,9 @@ host_measure() {  # $1 N, $2 result file, $3 what they are (VMs, servers, contai
     # vllm bench's own JSON and log of each server, next to the CSV (raw/ is not committed).
     [[ $SERVER != vllm ]] || extra=(--vllm-venv "$VLLM_CLIENT_VENV"
         --raw-dir "$(dirname "$out")/raw/$measure-$env-N$N-$(TZ="$RESULTS_TZ" date +%H%M%S)")
+    if (( TTFT_TRACE )); then
+        for t in "${TRACE_CMDS[@]}"; do extra+=(--trace-cmd "$t"); done
+    fi
     for t in "$@"; do        # the host must reach each server (guest firewall, wrong IP, proxy)
         curl -sf --noproxy '*' -m 5 "http://$t/health" >/dev/null \
             || die "no answer from http://$t/health on the host; is the server up and listening on 0.0.0.0?"
@@ -860,7 +921,7 @@ host_measure() {  # $1 N, $2 result file, $3 what they are (VMs, servers, contai
         append_csv_server "$tmpd/out.csv" "$out" "$N"
         rows=$(( $(wc -l < "$tmpd/out.csv") - 1 ))
     fi
-    [[ $measure != *ttft ]] || summary "$tmpd" "$N" "$what"
+    [[ $measure != *ttft && $measure != ttft-detail ]] || summary "$tmpd" "$N" "$what"
     rm -rf "$tmpd"
     echo "added $rows rows to $out"
     (( rc == 0 )) || die "$measure failed on at least one server (see above); the others' rows are saved"
